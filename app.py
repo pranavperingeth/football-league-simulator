@@ -16,6 +16,7 @@ Optional environment variables:
 """
 import hmac
 import os
+import random
 import sqlite3
 from datetime import datetime
 from functools import wraps
@@ -62,6 +63,16 @@ CREATE TABLE IF NOT EXISTS matches (
     home_goals INTEGER NOT NULL CHECK (home_goals >= 0),
     away_goals INTEGER NOT NULL CHECK (away_goals >= 0),
     played_at TEXT NOT NULL,
+    CHECK (home_id != away_id)
+);
+
+CREATE TABLE IF NOT EXISTS fixtures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    round_no INTEGER NOT NULL,
+    home_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    away_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    match_id INTEGER REFERENCES matches(id) ON DELETE SET NULL,
     CHECK (home_id != away_id)
 );
 """
@@ -139,6 +150,30 @@ def parse_team_names(raw):
             seen.add(name.lower())
             names.append(name)
     return names
+
+
+def generate_rounds(team_ids):
+    """Single round-robin (circle method): every pair of teams meets exactly once.
+    Returns a list of rounds; each round is a list of (home_id, away_id)."""
+    ids = list(team_ids)
+    random.shuffle(ids)
+    if len(ids) % 2:
+        ids.append(None)  # None = bye (odd number of teams)
+    n = len(ids)
+    rounds = []
+    for r in range(n - 1):
+        pairs = []
+        for i in range(n // 2):
+            a, b = ids[i], ids[n - 1 - i]
+            if a is None or b is None:
+                continue
+            # alternate home/away so teams do not always play at home
+            if (i == 0 and r % 2) or (i > 0 and (r + i) % 2):
+                a, b = b, a
+            pairs.append((a, b))
+        rounds.append(pairs)
+        ids = [ids[0]] + [ids[-1]] + ids[1:-1]  # rotate all but the first team
+    return rounds
 
 
 def compute_table(db, tid):
@@ -277,9 +312,26 @@ def tournament(tid):
     scorers = sorted(table, key=lambda r: (-r["gf"], r["name"].lower()))
     played = [r for r in table if r["p"] > 0]
     best_defence = min(played, key=lambda r: (r["ga"], r["name"].lower())) if played else None
+    fixture_rows = db.execute(
+        """SELECT f.*, h.name AS home_name, a.name AS away_name,
+                  m.home_goals AS hg, m.away_goals AS ag
+           FROM fixtures f
+           JOIN teams h ON h.id = f.home_id
+           JOIN teams a ON a.id = f.away_id
+           LEFT JOIN matches m ON m.id = f.match_id
+           WHERE f.tournament_id = ? ORDER BY f.round_no, f.id""",
+        (tid,),
+    ).fetchall()
+    rounds = {}
+    for f in fixture_rows:
+        rounds.setdefault(f["round_no"], []).append(f)
+    fixtures_total = len(fixture_rows)
+    fixtures_played = sum(1 for f in fixture_rows if f["match_id"] is not None)
     return render_template(
         "tournament.html", t=t, table=table, teams=teams_sorted, matches=matches,
         match_count=match_count, scorers=scorers, best_defence=best_defence,
+        rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
+        fixtures_played=fixtures_played,
     )
 
 
@@ -312,13 +364,100 @@ def add_match(tid):
     if valid != 2:
         flash("Invalid teams for this tournament.", "error")
         return redirect(url_for("tournament", tid=tid))
-    db.execute(
+    cur = db.execute(
         """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at)
            VALUES (?, ?, ?, ?, ?, ?)""",
         (tid, home_id, away_id, hg, ag, now_str()),
     )
+    # if this pair has a pending fixture, mark it as played
+    db.execute(
+        """UPDATE fixtures SET match_id = ?
+           WHERE id = (SELECT id FROM fixtures
+                       WHERE tournament_id = ? AND match_id IS NULL
+                         AND ((home_id = ? AND away_id = ?) OR (home_id = ? AND away_id = ?))
+                       ORDER BY round_no LIMIT 1)""",
+        (cur.lastrowid, tid, home_id, away_id, away_id, home_id),
+    )
     db.commit()
     flash("Result saved. Table updated.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.route("/tournament/<int:tid>/fixtures/generate", methods=["POST"])
+@admin_required
+def generate_fixtures(tid):
+    db = get_db()
+    t = get_tournament(db, tid)
+    if t["status"] != "ongoing":
+        flash("Reopen the tournament before generating fixtures.", "error")
+        return redirect(url_for("tournament", tid=tid))
+    team_ids = [r["id"] for r in db.execute(
+        "SELECT id FROM teams WHERE tournament_id = ?", (tid,)).fetchall()]
+    if len(team_ids) < 2:
+        flash("Need at least 2 teams to generate fixtures.", "error")
+        return redirect(url_for("tournament", tid=tid))
+    # pairs that already have a result are not scheduled again
+    played = {frozenset((m["home_id"], m["away_id"])) for m in db.execute(
+        "SELECT home_id, away_id FROM matches WHERE tournament_id = ?", (tid,)).fetchall()}
+    db.execute("DELETE FROM fixtures WHERE tournament_id = ?", (tid,))
+    round_no = 0
+    created = 0
+    for pairs in generate_rounds(team_ids):
+        pairs = [p for p in pairs if frozenset(p) not in played]
+        if not pairs:
+            continue
+        round_no += 1
+        db.executemany(
+            "INSERT INTO fixtures (tournament_id, round_no, home_id, away_id) VALUES (?, ?, ?, ?)",
+            [(tid, round_no, h, a) for h, a in pairs],
+        )
+        created += len(pairs)
+    db.commit()
+    if created:
+        flash(f"Fixtures generated: {created} games over {round_no} rounds.", "ok")
+    else:
+        flash("Every pair of teams has already played - nothing left to schedule.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.route("/fixture/<int:fid>/result", methods=["POST"])
+@admin_required
+def fixture_result(fid):
+    db = get_db()
+    f = db.execute("SELECT * FROM fixtures WHERE id = ?", (fid,)).fetchone()
+    if f is None:
+        abort(404)
+    tid = f["tournament_id"]
+    t = get_tournament(db, tid)
+    if t["status"] != "ongoing":
+        flash("This tournament is finished. Reopen it to add results.", "error")
+    elif f["match_id"] is not None:
+        flash("That fixture already has a result.", "error")
+    else:
+        hg = parse_goals(request.form.get("home_goals"))
+        ag = parse_goals(request.form.get("away_goals"))
+        if hg is None or ag is None:
+            flash("Goals must be whole numbers between 0 and 99.", "error")
+        else:
+            cur = db.execute(
+                """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (tid, f["home_id"], f["away_id"], hg, ag, now_str()),
+            )
+            db.execute("UPDATE fixtures SET match_id = ? WHERE id = ?", (cur.lastrowid, fid))
+            db.commit()
+            flash("Result saved. Table updated.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.route("/tournament/<int:tid>/fixtures/clear", methods=["POST"])
+@admin_required
+def clear_fixtures(tid):
+    db = get_db()
+    get_tournament(db, tid)
+    db.execute("DELETE FROM fixtures WHERE tournament_id = ?", (tid,))
+    db.commit()
+    flash("Fixtures cleared. Played results are kept.", "ok")
     return redirect(url_for("tournament", tid=tid))
 
 
@@ -510,6 +649,15 @@ button.small{padding:4px 10px;font-size:.8rem}
 .bar{height:6px;background:#0e1626;border-radius:4px;overflow:hidden;margin-top:6px}
 .bar>div{height:100%;background:var(--accent)}
 .trophy{color:var(--gold)}
+.fx-round{margin:0 0 6px;font-size:.8rem;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.fx{display:grid;grid-template-columns:1fr auto 1fr auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+.fx:last-child{border-bottom:0}
+.fx .h{text-align:right}
+.fx input[type=number]{width:54px;padding:5px 6px;text-align:center}
+.fx form{display:flex;gap:6px;align-items:center;margin:0}
+.fx .vs{color:var(--muted);font-size:.8rem}
+.fx.done .score{margin:0}
+@media(max-width:640px){.fx{grid-template-columns:1fr auto 1fr}.fx>:last-child{grid-column:1/-1;justify-self:end}}
 </style>
 </head>
 <body>
@@ -665,6 +813,55 @@ button.small{padding:4px 10px;font-size:.8rem}
   <div class="actions"><button type="submit">Save result</button></div>
 </form>
 {% endif %}
+
+<h2>Fixtures</h2>
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+    <span class="muted">
+      {% if fixtures_total %}{{ fixtures_played }} of {{ fixtures_total }} fixtures played
+      {% else %}No fixtures yet. Each pair of teams plays one game.{% endif %}
+    </span>
+    {% if is_admin() and t['status'] == 'ongoing' %}
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <form method="post" action="{{ url_for('generate_fixtures', tid=t['id']) }}"
+            {% if fixtures_total %}onsubmit="return confirm('Regenerate fixtures? Unplayed fixtures will be reshuffled; played results are kept.')"{% endif %}>
+        <button type="submit">{% if fixtures_total %}Regenerate{% else %}Generate fixtures{% endif %}</button></form>
+      {% if fixtures_total %}
+      <form method="post" action="{{ url_for('clear_fixtures', tid=t['id']) }}"
+            onsubmit="return confirm('Remove all fixtures? Played results are kept.')">
+        <button class="secondary" type="submit">Clear</button></form>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+  {% for round_no, fx in rounds %}
+  <div style="margin-top:16px">
+    <div class="fx-round">Round {{ round_no }}</div>
+    {% for f in fx %}
+    <div class="fx {{ 'done' if f['match_id'] else '' }}">
+      <span class="h">{{ f['home_name'] }}</span>
+      {% if f['match_id'] %}
+        <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
+        <span>{{ f['away_name'] }}</span>
+        <span class="badge completed" style="background:#12301f;color:#9be6b8">Played</span>
+      {% elif is_admin() and t['status'] == 'ongoing' %}
+        <form method="post" action="{{ url_for('fixture_result', fid=f['id']) }}" id="fx{{ f['id'] }}">
+          <input type="number" name="home_goals" min="0" max="99" value="0" required aria-label="Home goals">
+          <span class="vs">-</span>
+          <input type="number" name="away_goals" min="0" max="99" value="0" required aria-label="Away goals">
+        </form>
+        <span>{{ f['away_name'] }}</span>
+        <button class="small" type="submit" form="fx{{ f['id'] }}">Save</button>
+      {% else %}
+        <span class="vs">vs</span>
+        <span>{{ f['away_name'] }}</span>
+        <span class="muted" style="font-size:.8rem">Upcoming</span>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</div>
 
 <div class="grid cols2">
   <div>
