@@ -8,6 +8,10 @@ Run:
     python app.py
 Open http://localhost:5000
 
+Fun extras (streak flames, position arrows, awards, title race, Elo win
+chances, confetti, head-to-head, record books) are all computed on the fly
+from the existing tables, so there are NO schema changes and nothing to migrate.
+
 Optional environment variables:
     ADMIN_PASSWORD  -> if set, only logged-in admins can add/delete results
     SECRET_KEY      -> session secret (set this if you use ADMIN_PASSWORD)
@@ -176,7 +180,7 @@ def generate_rounds(team_ids):
     return rounds
 
 
-def compute_table(db, tid):
+def compute_table(db, tid, skip_last=False):
     """Build the league table: 3 pts win, 1 pt draw.
     Sorted by Points, Goal Difference, Goals For, then name."""
     teams = db.execute(
@@ -190,6 +194,8 @@ def compute_table(db, tid):
     matches = db.execute(
         "SELECT * FROM matches WHERE tournament_id = ? ORDER BY id", (tid,)
     ).fetchall()
+    if skip_last:  # used to work out "position before the latest result"
+        matches = matches[:-1]
     for m in matches:
         h, a = rows[m["home_id"]], rows[m["away_id"]]
         hg, ag = m["home_goals"], m["away_goals"]
@@ -220,7 +226,18 @@ def compute_table(db, tid):
             a["form"].append("D")
     for r in rows.values():
         r["gd"] = r["gf"] - r["ga"]
-        r["form"] = r["form"][-5:]
+        seq = r["form"]
+        r["wstreak"] = trailing(seq, lambda x: x == "W")
+        r["lstreak"] = trailing(seq, lambda x: x == "L")
+        unbeaten = trailing(seq, lambda x: x != "L")
+        r["badge"], r["badge_tip"] = "", ""
+        if r["wstreak"] >= 3:
+            r["badge"], r["badge_tip"] = "🔥", f"{r['wstreak']} wins in a row"
+        elif r["lstreak"] >= 3:
+            r["badge"], r["badge_tip"] = "🥶", f"{r['lstreak']} defeats in a row"
+        elif unbeaten >= 5:
+            r["badge"], r["badge_tip"] = "🛡️", f"Unbeaten in {unbeaten}"
+        r["form"] = seq[-5:]
     table = sorted(
         rows.values(),
         key=lambda r: (-r["pts"], -r["gd"], -r["gf"], r["name"].lower()),
@@ -228,6 +245,120 @@ def compute_table(db, tid):
     for i, r in enumerate(table, 1):
         r["pos"] = i
     return table, len(matches)
+
+
+# ----------------------------------------------------------------------------
+# Fun stuff (computed on the fly from existing tables - no DB changes needed)
+# ----------------------------------------------------------------------------
+def trailing(seq, ok):
+    """How many items at the END of seq satisfy ok()."""
+    n = 0
+    for x in reversed(seq):
+        if not ok(x):
+            break
+        n += 1
+    return n
+
+
+def win_chance(r_home, r_away):
+    """Elo expected score (0..1) for the first team."""
+    return 1 / (1 + 10 ** ((r_away - r_home) / 400))
+
+
+def compute_elo(db):
+    """Replay every match ever played (all tournaments, teams matched by
+    name) and return ({lowercase name: elo}, {lowercase name: nice name})."""
+    rows = db.execute(
+        """SELECT h.name AS hn, a.name AS an, m.home_goals AS hg, m.away_goals AS ag
+           FROM matches m
+           JOIN teams h ON h.id = m.home_id
+           JOIN teams a ON a.id = m.away_id
+           ORDER BY m.id"""
+    ).fetchall()
+    elo, names = {}, {}
+    for r in rows:
+        hk, ak = r["hn"].lower(), r["an"].lower()
+        names.setdefault(hk, r["hn"])
+        names.setdefault(ak, r["an"])
+        rh, ra = elo.get(hk, 1000.0), elo.get(ak, 1000.0)
+        exp = win_chance(rh, ra)
+        score = 1.0 if r["hg"] > r["ag"] else (0.5 if r["hg"] == r["ag"] else 0.0)
+        k = 24 * (1 + 0.25 * min(abs(r["hg"] - r["ag"]), 4))  # big wins count more
+        elo[hk] = rh + k * (score - exp)
+        elo[ak] = ra - k * (score - exp)
+    return elo, names
+
+
+def match_tag(hg, ag):
+    diff, total = abs(hg - ag), hg + ag
+    if total == 0:
+        return "😴 Snoozefest"
+    if diff >= 4:
+        return "💥 Thrashing"
+    if total >= 6:
+        return "🎆 Goal fest"
+    if hg == ag and total >= 4:
+        return "🎭 Thriller draw"
+    return ""
+
+
+def build_awards(table, matches):
+    """List of (icon, title, who, detail) fun awards for a tournament."""
+    awards = []
+    hot = max(table, key=lambda r: (r["wstreak"], r["gf"]))
+    if hot["wstreak"] >= 2:
+        awards.append(("🔥", "On fire", hot["name"], f"{hot['wstreak']} wins in a row"))
+    cold = max(table, key=lambda r: (r["lstreak"], r["ga"]))
+    if cold["lstreak"] >= 2:
+        awards.append(("🥶", "Ice cold", cold["name"], f"{cold['lstreak']} defeats in a row"))
+    drawer = max(table, key=lambda r: (r["d"], -r["p"]))
+    if drawer["d"] >= 2:
+        awards.append(("🤝", "Draw specialists", drawer["name"], f"{drawer['d']} draws"))
+    played = [r for r in table if r["p"]]
+    if played:
+        ent = max(played, key=lambda r: ((r["gf"] + r["ga"]) / r["p"], r["p"]))
+        awards.append(("🎢", "Entertainers", ent["name"],
+                       f"{(ent['gf'] + ent['ga']) / ent['p']:.1f} goals per game"))
+    if matches:
+        big = max(matches, key=lambda m: abs(m["home_goals"] - m["away_goals"]))
+        diff = abs(big["home_goals"] - big["away_goals"])
+        if diff >= 2:
+            awards.append(("💥", "Biggest thrashing",
+                           f"{big['home_name']} {big['home_goals']}-{big['away_goals']} {big['away_name']}",
+                           f"won by {diff} goals"))
+        fest = max(matches, key=lambda m: m["home_goals"] + m["away_goals"])
+        tot = fest["home_goals"] + fest["away_goals"]
+        if tot >= 4:
+            awards.append(("🎆", "Goal fest",
+                           f"{fest['home_name']} {fest['home_goals']}-{fest['away_goals']} {fest['away_name']}",
+                           f"{tot} goals in one game"))
+    return awards
+
+
+def build_title_race(table, fixture_rows, match_count):
+    """Uses remaining fixtures to see who can still win the league.
+    Marks rows with title_status = 'clinched' / 'out'."""
+    if not fixture_rows or not match_count or len(table) < 2:
+        return None
+    rem = {r["id"]: 0 for r in table}
+    for f in fixture_rows:
+        if f["match_id"] is None:
+            rem[f["home_id"]] += 1
+            rem[f["away_id"]] += 1
+    for r in table:
+        r["maxpts"] = r["pts"] + 3 * rem[r["id"]]
+        r["title_status"] = ""
+    leader, others = table[0], table[1:]
+    if leader["pts"] > max(o["maxpts"] for o in others):
+        leader["title_status"] = "clinched"
+        return {"clinched": leader["name"], "alive": 1}
+    alive = 1
+    for o in others:
+        if o["maxpts"] < leader["pts"]:
+            o["title_status"] = "out"
+        else:
+            alive += 1
+    return {"clinched": None, "alive": alive}
 
 
 # ----------------------------------------------------------------------------
@@ -300,6 +431,11 @@ def tournament(tid):
     db = get_db()
     t = get_tournament(db, tid)
     table, match_count = compute_table(db, tid)
+    # position arrows: compare with the table before the latest result
+    prev_table, _n = compute_table(db, tid, skip_last=True)
+    prev_pos = {r["id"]: r["pos"] for r in prev_table}
+    for r in table:
+        r["move"] = prev_pos[r["id"]] - r["pos"] if match_count >= 2 else 0
     teams_sorted = sorted(table, key=lambda r: r["name"].lower())
     matches = db.execute(
         """SELECT m.*, h.name AS home_name, a.name AS away_name
@@ -322,16 +458,27 @@ def tournament(tid):
            WHERE f.tournament_id = ? ORDER BY f.round_no, f.id""",
         (tid,),
     ).fetchall()
+    elo, _names = compute_elo(db)
+    key_of = {r["id"]: r["name"].lower() for r in table}
     rounds = {}
     for f in fixture_rows:
+        f = dict(f)
+        f["ph"] = None  # home win chance in %, only for upcoming fixtures
+        if f["match_id"] is None:
+            hk, ak = key_of[f["home_id"]], key_of[f["away_id"]]
+            if hk in elo or ak in elo:
+                f["ph"] = round(win_chance(elo.get(hk, 1000.0), elo.get(ak, 1000.0)) * 100)
         rounds.setdefault(f["round_no"], []).append(f)
     fixtures_total = len(fixture_rows)
     fixtures_played = sum(1 for f in fixture_rows if f["match_id"] is not None)
+    title_race = build_title_race(table, fixture_rows, match_count)
+    awards = build_awards(table, matches) if match_count else []
+    matches = [dict(m, tag=match_tag(m["home_goals"], m["away_goals"])) for m in matches]
     return render_template(
         "tournament.html", t=t, table=table, teams=teams_sorted, matches=matches,
         match_count=match_count, scorers=scorers, best_defence=best_defence,
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
-        fixtures_played=fixtures_played,
+        fixtures_played=fixtures_played, title_race=title_race, awards=awards,
     )
 
 
@@ -499,8 +646,8 @@ def finish_tournament(tid):
         (now_str(), winner["name"], winner["pts"], top["name"], top["gf"], tid),
     )
     db.commit()
-    flash(f"Tournament finished. Champion: {winner['name']}", "ok")
-    return redirect(url_for("tournament", tid=tid))
+    flash(f"🏆 Tournament finished. Champion: {winner['name']}", "ok")
+    return redirect(url_for("tournament", tid=tid, party=1))
 
 
 @app.route("/tournament/<int:tid>/reopen", methods=["POST"])
@@ -544,15 +691,20 @@ def hall_of_fame():
         key = name.lower()
         if key not in stats:
             stats[key] = {"name": name, "titles": 0, "scorer_awards": 0, "p": 0,
-                          "w": 0, "d": 0, "l": 0, "gf": 0, "ga": 0}
+                          "w": 0, "d": 0, "l": 0, "gf": 0, "ga": 0,
+                          "cur": 0, "best": 0}
         return stats[key]
 
     rows = db.execute(
-        """SELECT h.name AS hn, a.name AS an, m.home_goals AS hg, m.away_goals AS ag
+        """SELECT h.name AS hn, a.name AS an, m.home_goals AS hg, m.away_goals AS ag,
+                  t.name AS tn
            FROM matches m
            JOIN teams h ON h.id = m.home_id
-           JOIN teams a ON a.id = m.away_id"""
+           JOIN teams a ON a.id = m.away_id
+           JOIN tournaments t ON t.id = m.tournament_id
+           ORDER BY m.id"""
     ).fetchall()
+    biggest_win = highest = None
     for r in rows:
         h, a = entry(r["hn"]), entry(r["an"])
         h["p"] += 1
@@ -570,6 +722,15 @@ def hall_of_fame():
         else:
             h["d"] += 1
             a["d"] += 1
+        # win streaks (across every tournament) and record games
+        for side, won in ((h, r["hg"] > r["ag"]), (a, r["ag"] > r["hg"])):
+            side["cur"] = side["cur"] + 1 if won else 0
+            side["best"] = max(side["best"], side["cur"])
+        diff, total = abs(r["hg"] - r["ag"]), r["hg"] + r["ag"]
+        if biggest_win is None or diff > biggest_win[0]:
+            biggest_win = (diff, r)
+        if highest is None or total > highest[0]:
+            highest = (total, r)
     for c in champions:
         if c["winner_name"]:
             entry(c["winner_name"])["titles"] += 1
@@ -580,7 +741,78 @@ def hall_of_fame():
         stats.values(),
         key=lambda s: (-s["titles"], -s["scorer_awards"], -s["gf"], s["name"].lower()),
     )
-    return render_template("hall.html", champions=champions, all_time=all_time)
+    elo, _names = compute_elo(db)
+    for st in all_time:
+        st["elo"] = round(elo.get(st["name"].lower(), 1000))
+
+    records = []
+    if rows:
+        d, rec = biggest_win
+        if d > 0:
+            records.append(("💥", "Biggest win ever",
+                            f"{rec['hn']} {rec['hg']}-{rec['ag']} {rec['an']}", rec["tn"]))
+        tot, rec = highest
+        if tot > 0:
+            records.append(("🎆", "Most goals in a game",
+                            f"{rec['hn']} {rec['hg']}-{rec['ag']} {rec['an']}",
+                            f"{tot} goals · {rec['tn']}"))
+        streaker = max(stats.values(), key=lambda x: (x["best"], x["gf"]))
+        if streaker["best"] >= 2:
+            records.append(("🔥", "Longest win streak", streaker["name"],
+                            f"{streaker['best']} wins in a row"))
+        gunner = max(stats.values(), key=lambda x: (x["gf"], x["name"].lower()))
+        if gunner["gf"] > 0:
+            records.append(("🎯", "Most goals all-time", gunner["name"],
+                            f"{gunner['gf']} goals"))
+    return render_template("hall.html", champions=champions, all_time=all_time,
+                           records=records)
+
+
+@app.route("/head-to-head")
+def head_to_head():
+    db = get_db()
+    names = {}
+    for r in db.execute("SELECT DISTINCT name FROM teams"):
+        names.setdefault(r["name"].lower(), r["name"])
+    options = sorted(names.items(), key=lambda kv: kv[1].lower())
+    ka = request.args.get("a", "").lower()
+    kb = request.args.get("b", "").lower()
+    res = None
+    if ka and kb and ka != kb and ka in names and kb in names:
+        res = {"an": names[ka], "bn": names[kb], "aw": 0, "bw": 0, "d": 0,
+               "agf": 0, "bgf": 0, "meetings": []}
+        rows = db.execute(
+            """SELECT h.name AS hn, a.name AS an, m.home_goals AS hg, m.away_goals AS ag,
+                      m.played_at, t.name AS tn
+               FROM matches m
+               JOIN teams h ON h.id = m.home_id
+               JOIN teams a ON a.id = m.away_id
+               JOIN tournaments t ON t.id = m.tournament_id
+               ORDER BY m.id DESC"""
+        ).fetchall()
+        for r in rows:
+            if {r["hn"].lower(), r["an"].lower()} != {ka, kb}:
+                continue
+            a_home = r["hn"].lower() == ka
+            ag_, bg_ = (r["hg"], r["ag"]) if a_home else (r["ag"], r["hg"])
+            res["agf"] += ag_
+            res["bgf"] += bg_
+            if ag_ > bg_:
+                res["aw"] += 1
+            elif ag_ < bg_:
+                res["bw"] += 1
+            else:
+                res["d"] += 1
+            res["meetings"].append(dict(r))
+        total = len(res["meetings"])
+        res["total"] = total
+        if total:
+            res["apct"] = round(res["aw"] * 100 / total)
+            res["bpct"] = round(res["bw"] * 100 / total)
+            res["dpct"] = 100 - res["apct"] - res["bpct"]
+        elo, _n = compute_elo(db)
+        res["ea"] = round(win_chance(elo.get(ka, 1000.0), elo.get(kb, 1000.0)) * 100)
+    return render_template("h2h.html", options=options, a=ka, b=kb, res=res)
 
 
 # ----------------------------------------------------------------------------
@@ -658,6 +890,23 @@ button.small{padding:4px 10px;font-size:.8rem}
 .fx .vs{color:var(--muted);font-size:.8rem}
 .fx.done .score{margin:0}
 @media(max-width:640px){.fx{grid-template-columns:1fr auto 1fr}.fx>:last-child{grid-column:1/-1;justify-self:end}}
+.up{color:var(--accent);font-size:.62rem;margin-left:3px}
+.down{color:var(--red);font-size:.62rem;margin-left:3px}
+.flame{display:inline-block;animation:flick .9s ease-in-out infinite alternate}
+@keyframes flick{to{transform:scale(1.25) rotate(8deg)}}
+.champ{cursor:pointer;background:linear-gradient(110deg,#172033 30%,#2a2410 45%,#3a3015 50%,#2a2410 55%,#172033 70%);background-size:250% 100%;animation:shine 4s linear infinite}
+@keyframes shine{to{background-position:-150% 0}}
+.race{border-color:#5a4a18;background:#241f10}
+.odds{color:var(--muted);font-size:.72rem;margin:0 6px}
+.tag{display:inline-block;font-size:.7rem;padding:1px 8px;border-radius:999px;background:#2a3858;color:var(--text);margin-left:6px;white-space:nowrap}
+.award .value{font-size:1.02rem}
+.row2{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:end}
+.vsbig{font-weight:800;color:var(--gold);padding-bottom:8px}
+.h2h-bar{display:flex;height:36px;border-radius:8px;overflow:hidden;font-weight:800;color:#04210f;margin:12px 0}
+.h2h-bar div{display:flex;align-items:center;justify-content:center;min-width:0}
+.h2h-bar .a{background:var(--accent)}.h2h-bar .d{background:#9aa6bd}.h2h-bar .b{background:var(--blue)}
+@media(max-width:640px){.row2{grid-template-columns:1fr}.vsbig{text-align:center;padding:0}}
+@media(prefers-reduced-motion:reduce){.champ,.flame{animation:none}}
 </style>
 </head>
 <body>
@@ -666,6 +915,7 @@ button.small{padding:4px 10px;font-size:.8rem}
   <nav>
     <a href="{{ url_for('index') }}">Tournaments</a>
     <a href="{{ url_for('hall_of_fame') }}">Hall of Fame</a>
+    <a href="{{ url_for('head_to_head') }}">Head to head</a>
     {% if password_enabled %}
       {% if is_admin() %}<a href="{{ url_for('logout') }}">Logout</a>
       {% else %}<a href="{{ url_for('login') }}">Admin login</a>{% endif %}
@@ -678,6 +928,47 @@ button.small{padding:4px 10px;font-size:.8rem}
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
+<script>
+(function(){
+  var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  window.launchConfetti = function(){
+    if (reduce) return;
+    var c = document.createElement('canvas');
+    c.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:9999';
+    document.body.appendChild(c);
+    c.width = innerWidth; c.height = innerHeight;
+    var ctx = c.getContext('2d');
+    var colors = ['#f5c542','#2ecc71','#4c8dff','#e5534b','#ffffff'];
+    var ps = [];
+    for (var i = 0; i < 170; i++) ps.push({
+      x: Math.random() * c.width, y: -20 - Math.random() * c.height * 0.5,
+      w: 6 + Math.random() * 6, h: 8 + Math.random() * 8,
+      vx: -2 + Math.random() * 4, vy: 2 + Math.random() * 4,
+      r: Math.random() * 6, vr: -0.2 + Math.random() * 0.4, c: colors[i % colors.length]});
+    var t0 = performance.now();
+    (function frame(t){
+      ctx.clearRect(0, 0, c.width, c.height);
+      ps.forEach(function(p){
+        p.x += p.vx; p.y += p.vy; p.vy += 0.04; p.r += p.vr;
+        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.r);
+        ctx.fillStyle = p.c; ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h); ctx.restore();
+      });
+      if (t - t0 < 4500) requestAnimationFrame(frame); else c.remove();
+    })(t0);
+  };
+  var flag = document.querySelector('[data-party]');
+  if (flag) {
+    var key = 'party-' + flag.getAttribute('data-party');
+    var force = location.search.indexOf('party=1') !== -1;
+    var seen = false;
+    try { seen = sessionStorage.getItem(key); } catch (e) {}
+    if (force || !seen) {
+      try { sessionStorage.setItem(key, '1'); } catch (e) {}
+      setTimeout(launchConfetti, 300);
+    }
+  }
+})();
+</script>
 </body>
 </html>""",
 
@@ -745,7 +1036,7 @@ button.small{padding:4px 10px;font-size:.8rem}
 </div>
 
 {% if t['status'] == 'completed' %}
-<div class="card" style="border-color:#5a4a18;margin-bottom:16px">
+<div class="card champ" data-party="{{ t['id'] }}" onclick="launchConfetti()" title="Click for confetti!" style="border-color:#5a4a18;margin-bottom:16px">
   <span class="trophy">&#127942;</span> <strong>Champion: {{ t['winner_name'] }}</strong>
   <span class="muted">({{ t['winner_points'] }} pts)</span><br>
   <span class="muted">Top scoring team: {{ t['top_scorer_name'] }} ({{ t['top_scorer_goals'] }} goals)
@@ -767,7 +1058,23 @@ button.small{padding:4px 10px;font-size:.8rem}
     <div class="value">{{ match_count }}</div></div>
 </div>
 
+{% if awards %}
+<h2>&#127941; Fun awards</h2>
+<div class="grid cols4">
+  {% for icon, title, who, sub in awards %}
+  <div class="card stat award"><div class="label">{{ icon }} {{ title }}</div>
+    <div class="value">{{ who }}</div><div class="small">{{ sub }}</div></div>
+  {% endfor %}
+</div>
+{% endif %}
+
 <h2>League table</h2>
+{% if title_race and t['status'] == 'ongoing' %}
+<div class="card race" style="margin-bottom:12px">
+  {% if title_race['clinched'] %}&#128081; <strong>{{ title_race['clinched'] }}</strong> have clinched the title. Nobody can catch them!
+  {% else %}&#127937; Title race: <strong>{{ title_race['alive'] }}</strong> teams can still win the league.{% endif %}
+</div>
+{% endif %}
 <div class="card scroll" style="padding:6px 10px">
 <table>
   <thead><tr>
@@ -777,8 +1084,10 @@ button.small{padding:4px 10px;font-size:.8rem}
   <tbody>
   {% for r in table %}
     <tr class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
-      <td class="pos">{{ r['pos'] }}</td>
-      <td class="team"><strong>{{ r['name'] }}</strong></td>
+      <td class="pos">{{ r['pos'] }}{% if r['move'] > 0 %}<span class="up" title="Up since last result">&#9650;{{ r['move'] }}</span>{% elif r['move'] < 0 %}<span class="down" title="Down since last result">&#9660;{{ -r['move'] }}</span>{% endif %}</td>
+      <td class="team"><strong>{{ r['name'] }}</strong>
+        {% if r['badge'] %}<span class="{{ 'flame' if r['badge'] == '🔥' else '' }}" title="{{ r['badge_tip'] }}">{{ r['badge'] }}</span>{% endif %}
+        {% if r['title_status'] == 'clinched' %}<span title="Champions!">&#128081;</span>{% elif r['title_status'] == 'out' %}<span class="muted" title="Can no longer catch the leader">&#10006;</span>{% endif %}</td>
       <td>{{ r['p'] }}</td><td>{{ r['w'] }}</td><td>{{ r['d'] }}</td><td>{{ r['l'] }}</td>
       <td>{{ r['gf'] }}</td><td>{{ r['ga'] }}</td>
       <td class="{{ 'pos-gd' if r['gd'] > 0 else ('neg-gd' if r['gd'] < 0 else '') }}">{{ '%+d'|format(r['gd']) if r['gd'] != 0 else 0 }}</td>
@@ -789,7 +1098,8 @@ button.small{padding:4px 10px;font-size:.8rem}
   </tbody>
 </table>
 </div>
-<p class="muted" style="font-size:.8rem">Win = 3 pts, draw = 1 pt. Ties are broken by goal difference, then goals scored.</p>
+<p class="muted" style="font-size:.8rem">Win = 3 pts, draw = 1 pt. Ties are broken by goal difference, then goals scored.
+  &#128293; 3+ wins in a row &middot; &#129398; 3+ defeats in a row &middot; &#128737;&#65039; unbeaten in 5 &middot; &#9650;&#9660; movement since the last result.</p>
 
 {% if is_admin() and t['status'] == 'ongoing' %}
 <h2>Add match result</h2>
@@ -834,15 +1144,18 @@ button.small{padding:4px 10px;font-size:.8rem}
     </div>
     {% endif %}
   </div>
+  {% if fixtures_total and fixtures_played < fixtures_total %}
+  <div class="muted" style="font-size:.75rem;margin-top:8px">&#128302; The % next to upcoming fixtures is each team's Elo win chance, based on all past results.</div>
+  {% endif %}
   {% for round_no, fx in rounds %}
   <div style="margin-top:16px">
     <div class="fx-round">Round {{ round_no }}</div>
     {% for f in fx %}
     <div class="fx {{ 'done' if f['match_id'] else '' }}">
-      <span class="h">{{ f['home_name'] }}</span>
+      <span class="h">{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ f['ph'] }}%</span>{% endif %}{{ f['home_name'] }}</span>
       {% if f['match_id'] %}
         <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
-        <span>{{ f['away_name'] }}</span>
+        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <span class="badge completed" style="background:#12301f;color:#9be6b8">Played</span>
       {% elif is_admin() and t['status'] == 'ongoing' %}
         <form method="post" action="{{ url_for('fixture_result', fid=f['id']) }}" id="fx{{ f['id'] }}">
@@ -850,11 +1163,11 @@ button.small{padding:4px 10px;font-size:.8rem}
           <span class="vs">-</span>
           <input type="number" name="away_goals" min="0" max="99" value="0" required aria-label="Away goals">
         </form>
-        <span>{{ f['away_name'] }}</span>
+        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <button class="small" type="submit" form="fx{{ f['id'] }}">Save</button>
       {% else %}
         <span class="vs">vs</span>
-        <span>{{ f['away_name'] }}</span>
+        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <span class="muted" style="font-size:.8rem">Upcoming</span>
       {% endif %}
     </div>
@@ -887,6 +1200,7 @@ button.small{padding:4px 10px;font-size:.8rem}
             <span>{{ m['home_name'] }}</span>
             <span class="score">{{ m['home_goals'] }} - {{ m['away_goals'] }}</span>
             <span>{{ m['away_name'] }}</span>
+            {% if m['tag'] %}<span class="tag">{{ m['tag'] }}</span>{% endif %}
             <div class="muted" style="font-size:.75rem">{{ m['played_at'] }}</div>
           </div>
           {% if is_admin() and t['status'] == 'ongoing' %}
@@ -925,6 +1239,16 @@ button.small{padding:4px 10px;font-size:.8rem}
 <h1>&#127942; Hall of Fame</h1>
 <p class="sub">League winners and top scoring teams from every finished tournament.</p>
 
+{% if records %}
+<h2>&#128220; Record books</h2>
+<div class="grid cols4">
+  {% for icon, title, who, sub in records %}
+  <div class="card stat award"><div class="label">{{ icon }} {{ title }}</div>
+    <div class="value">{{ who }}</div><div class="small">{{ sub }}</div></div>
+  {% endfor %}
+</div>
+{% endif %}
+
 <h2>League winners</h2>
 <div class="card scroll" style="padding:6px 10px">
 {% if champions %}
@@ -952,7 +1276,7 @@ button.small{padding:4px 10px;font-size:.8rem}
 {% if all_time %}
 <table>
   <thead><tr><th>#</th><th class="team">Team</th><th>Titles</th><th>Top scorer awards</th>
-    <th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th></tr></thead>
+    <th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th title="Elo power rating, everyone starts at 1000">&#9889; Elo</th></tr></thead>
   <tbody>
   {% for s in all_time %}
     <tr>
@@ -961,14 +1285,73 @@ button.small{padding:4px 10px;font-size:.8rem}
       <td>{% if s['titles'] %}<span class="trophy">&#127942;</span> {{ s['titles'] }}{% else %}0{% endif %}</td>
       <td>{{ s['scorer_awards'] }}</td>
       <td>{{ s['p'] }}</td><td>{{ s['w'] }}</td><td>{{ s['d'] }}</td><td>{{ s['l'] }}</td>
-      <td>{{ s['gf'] }}</td><td>{{ s['ga'] }}</td>
+      <td>{{ s['gf'] }}</td><td>{{ s['ga'] }}</td><td><strong>{{ s['elo'] }}</strong></td>
     </tr>
   {% endfor %}
   </tbody>
 </table>
 {% else %}<p class="muted" style="padding:8px">No data yet.</p>{% endif %}
 </div>
-<p class="muted" style="font-size:.8rem">Teams are matched across tournaments by name (case-insensitive).</p>
+<p class="muted" style="font-size:.8rem">Teams are matched across tournaments by name (case-insensitive).
+  &#9889; Elo is a power rating built from every result ever played: beat strong teams and it climbs, big wins move it more.</p>
+{% endblock %}""",
+
+    "h2h.html": """{% extends "base.html" %}
+{% block title %}Head to head{% endblock %}
+{% block content %}
+<h1>&#9876;&#65039; Head to head</h1>
+<p class="sub">Pick any two teams to see their all-time rivalry across every tournament.</p>
+<form method="get" class="card">
+  <div class="row2">
+    <div><label for="a">Team A</label>
+      <select id="a" name="a" required>
+        <option value="" disabled {{ 'selected' if not a }}>Select</option>
+        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == a }}>{{ n }}</option>{% endfor %}
+      </select></div>
+    <div class="vsbig">VS</div>
+    <div><label for="b">Team B</label>
+      <select id="b" name="b" required>
+        <option value="" disabled {{ 'selected' if not b }}>Select</option>
+        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == b }}>{{ n }}</option>{% endfor %}
+      </select></div>
+  </div>
+  <div class="actions"><button type="submit">Settle it &#9876;&#65039;</button></div>
+</form>
+
+{% if res %}
+<div class="card" style="margin-top:16px">
+  <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
+    <strong>{{ res['an'] }}</strong><span class="muted">{{ res['total'] }} meeting{{ '' if res['total'] == 1 else 's' }}</span><strong>{{ res['bn'] }}</strong>
+  </div>
+  {% if res['total'] %}
+  <div class="h2h-bar">
+    <div class="a" style="width:{{ res['apct'] }}%">{{ res['aw'] if res['aw'] else '' }}</div>
+    <div class="d" style="width:{{ res['dpct'] }}%">{{ res['d'] if res['d'] else '' }}</div>
+    <div class="b" style="width:{{ res['bpct'] }}%">{{ res['bw'] if res['bw'] else '' }}</div>
+  </div>
+  <div style="display:flex;justify-content:space-between" class="muted">
+    <span>{{ res['agf'] }} goals</span><span>draws in grey</span><span>{{ res['bgf'] }} goals</span>
+  </div>
+  {% else %}
+  <p class="muted">These two have never met. Time to schedule a derby!</p>
+  {% endif %}
+  <p style="margin-bottom:0">&#128302; Elo says: <strong>{{ res['an'] }} {{ res['ea'] }}%</strong> vs <strong>{{ res['bn'] }} {{ 100 - res['ea'] }}%</strong></p>
+</div>
+
+{% if res['meetings'] %}
+<h2>Past meetings</h2>
+<div class="card">
+  {% for m in res['meetings'] %}
+  <div class="match"><div style="flex:1">
+    <span>{{ m['hn'] }}</span><span class="score">{{ m['hg'] }} - {{ m['ag'] }}</span><span>{{ m['an'] }}</span>
+    <span class="tag">{{ m['tn'] }}</span>
+    <div class="muted" style="font-size:.75rem">{{ m['played_at'] }}</div></div></div>
+  {% endfor %}
+</div>
+{% endif %}
+{% elif a and b %}
+<p class="muted" style="margin-top:14px">Pick two different teams.</p>
+{% endif %}
 {% endblock %}""",
 }
 
