@@ -1171,19 +1171,72 @@ button.small{padding:4px 10px;font-size:.8rem}
    afterwards, via the "Edit" control on a saved result).
 -------------------------------------------------------------------- */
 window.EFOOTBALL_SCAN = (function () {
+  // Pinned to an exact version (not a floating "@5") so the CDN can't
+  // silently serve a newer build with a different dist layout later.
+  var CDN_URLS = [
+    'https://cdn.jsdelivr.net/npm/tesseract.js@5.0.4/dist/tesseract.min.js',
+    'https://unpkg.com/tesseract.js@5.0.4/dist/tesseract.min.js'
+  ];
   var tesseractPromise = null;
+
+  function loadScript(src) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = src;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('script load failed: ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
 
   function ensureTesseract() {
     if (window.Tesseract) return Promise.resolve();
     if (tesseractPromise) return tesseractPromise;
-    tesseractPromise = new Promise(function (resolve, reject) {
-      var s = document.createElement('script');
-      s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
-      s.onload = function () { resolve(); };
-      s.onerror = function () { reject(new Error('Could not load the OCR engine (are you offline?)')); };
-      document.head.appendChild(s);
+    tesseractPromise = loadScript(CDN_URLS[0]).catch(function () {
+      return loadScript(CDN_URLS[1]); // second CDN as a fallback
+    }).catch(function () {
+      tesseractPromise = null; // let a later attempt retry rather than stay stuck
+      throw new Error('Could not load the OCR engine (are you offline, or is the CDN blocked?)');
     });
     return tesseractPromise;
+  }
+
+  // The eFootball result screen renders its score/stat numbers inside
+  // solid colour boxes. Tesseract's DEFAULT layout analysis (psm 3)
+  // treats those boxes as graphics and throws every number away - only
+  // the text labels survive, which is exactly the "stuck at 0-0" bug.
+  // Forcing "single uniform block of text" (psm 6) and upscaling the
+  // image first fixes this; verified against a real eFootball screenshot.
+  function upscale(file, factor) {
+    return Promise.resolve().then(function () {
+      if (!window.createImageBitmap) return file; // older browser: skip, use original
+      return createImageBitmap(file).then(function (bitmap) {
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round(bitmap.width * factor);
+        canvas.height = Math.round(bitmap.height * factor);
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        return canvas;
+      }).catch(function () { return file; });
+    });
+  }
+
+  function runOCR(file) {
+    var worker, image;
+    return ensureTesseract()
+      .then(function () { return upscale(file, 2); })
+      .then(function (img) { image = img; return Tesseract.createWorker('eng'); })
+      .then(function (w) {
+        worker = w;
+        return worker.setParameters({ tessedit_pageseg_mode: '6' });
+      })
+      .then(function () { return worker.recognize(image); })
+      .then(function (result) {
+        return worker.terminate().then(function () { return result; });
+      })
+      .catch(function (err) {
+        if (worker) { try { worker.terminate(); } catch (e) {} }
+        throw err;
+      });
   }
 
   // [stats key, regex that matches the OCR label, display suffix]
@@ -1208,7 +1261,12 @@ window.EFOOTBALL_SCAN = (function () {
     var stats = {};
     var statLineIdx = -1;
     lines.forEach(function (line, i) {
-      var m = line.match(/^(\d{1,3})\s*%?\s+([A-Za-z][A-Za-z ]{2,}?)\s+(\d{1,3})\s*%?$/);
+      // Not anchored to the start/end of the line on purpose: psm 6 often
+      // leaves stray OCR noise glyphs (from background art bleeding into
+      // the scan) before/after the real "NUM Label NUM" content, e.g.
+      // "Pe 1 Offsides 0 Deve" - the useful part just needs to be FOUND
+      // in the line, not be the whole line.
+      var m = line.match(/(\d{1,3})\s*%?\s+([A-Za-z][A-Za-z ]{2,}?)\s+(\d{1,3})\s*%?/);
       if (!m) return;
       var label = m[2].trim().toLowerCase();
       for (var k = 0; k < STAT_LABELS.length; k++) {
@@ -1225,7 +1283,11 @@ window.EFOOTBALL_SCAN = (function () {
     var score = null;
     for (var i = 0; i < headerEnd; i++) {
       if (!/[A-Za-z]{3,}/.test(lines[i])) continue;
-      var nums = lines[i].match(/\b\d{1,2}\b/g);
+      // No \b here on purpose: the center "VS" icon on the scoreboard
+      // often gets misread as a stray letter glued to a digit (e.g. the
+      // "1" in "6 a1" has no word boundary before it), which would make
+      // a boundary-anchored match miss it entirely.
+      var nums = lines[i].match(/\d{1,2}/g);
       if (nums && nums.length >= 2) {
         score = [parseInt(nums[0], 10), parseInt(nums[nums.length - 1], 10)];
         break;
@@ -1234,17 +1296,34 @@ window.EFOOTBALL_SCAN = (function () {
     return { score: score, stats: stats };
   }
 
-  function renderPreview(container, stats) {
+  function escapeHtml(s) {
+    var d = document.createElement('div');
+    d.textContent = s;
+    return d.innerHTML;
+  }
+
+  function renderPreview(container, stats, rawText, ok) {
     if (!container) return;
     var hasAny = Object.keys(stats).length > 0;
-    container.innerHTML = hasAny
-      ? '<div class="scan-preview"><strong style="font-size:.8rem">Also picked up from the screenshot:</strong><br>' +
+    var html = '<div class="scan-preview">';
+    if (hasAny) {
+      html += '<strong style="font-size:.8rem">Also picked up from the screenshot:</strong><br>' +
         Object.keys(stats).map(function (k) {
           return '<span class="muted" style="font-size:.75rem">' + k.replace(/_/g, ' ') + ': ' +
             stats[k][0] + ' - ' + stats[k][1] + '</span>';
         }).join(' &middot; ') +
-        '<div class="warn" style="margin-top:6px;font-size:.75rem">Double-check the score fields above - OCR can misread digits.</div></div>'
-      : '';
+        '<div class="warn" style="margin-top:6px;font-size:.75rem">Double-check the score fields above - OCR can misread digits.</div>';
+    } else if (!ok) {
+      html += '<span class="muted" style="font-size:.78rem">No score or stats recognized from that image.</span>';
+    }
+    if (rawText) {
+      html += '<details style="margin-top:8px"><summary style="font-size:.72rem;cursor:pointer;color:var(--muted)">' +
+        'Show recognized text (for troubleshooting)</summary>' +
+        '<pre style="white-space:pre-wrap;font-size:.7rem;margin:6px 0 0;color:var(--muted)">' +
+        escapeHtml(rawText) + '</pre></details>';
+    }
+    html += '</div>';
+    container.innerHTML = html;
   }
 
   function setStatus(widget, text) {
@@ -1271,10 +1350,10 @@ window.EFOOTBALL_SCAN = (function () {
     if (widget) setStatus(widget, 'Reading screenshot…');
     else if (label) label.innerHTML = '&#8987;';
 
-    ensureTesseract()
-      .then(function () { return Tesseract.recognize(file, 'eng'); })
+    runOCR(file)
       .then(function (result) {
-        var parsed = parseText((result && result.data && result.data.text) || '');
+        var rawText = (result && result.data && result.data.text) || '';
+        var parsed = parseText(rawText);
         var hg = form.querySelector('[name=home_goals]');
         var ag = form.querySelector('[name=away_goals]');
         var ok = false;
@@ -1300,14 +1379,14 @@ window.EFOOTBALL_SCAN = (function () {
             area.className = 'scan-result-area';
             widget.insertAdjacentElement('afterend', area);
           }
-          renderPreview(area, parsed.stats);
+          renderPreview(area, parsed.stats, rawText, ok);
         } else if (label) {
           label.innerHTML = ok ? '&#9989;' : '&#9888;&#65039;';
           setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
         }
       })
       .catch(function (err) {
-        if (widget) setStatus(widget, '⚠️ Scan failed - enter the score manually.');
+        if (widget) setStatus(widget, '⚠️ Scan failed (' + (err && err.message ? err.message : 'unknown error') + ') - enter the score manually.');
         else if (label) { label.innerHTML = '&#9888;&#65039;'; setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000); }
         console.error(err);
       });
