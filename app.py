@@ -20,6 +20,7 @@ Optional environment variables:
 """
 import hashlib
 import hmac
+import json
 import os
 import random
 import sqlite3
@@ -68,6 +69,7 @@ CREATE TABLE IF NOT EXISTS matches (
     home_goals INTEGER NOT NULL CHECK (home_goals >= 0),
     away_goals INTEGER NOT NULL CHECK (away_goals >= 0),
     played_at TEXT NOT NULL,
+    stats_json TEXT,
     CHECK (home_id != away_id)
 );
 
@@ -86,6 +88,13 @@ CREATE TABLE IF NOT EXISTS fixtures (
 def init_db():
     con = sqlite3.connect(DB_PATH)
     con.executescript(SCHEMA)
+    # matches.stats_json is new - add it for DBs created before this column
+    # existed (CREATE TABLE IF NOT EXISTS won't add a column to an existing
+    # table, so this ALTER is the migration for upgraders).
+    try:
+        con.execute("ALTER TABLE matches ADD COLUMN stats_json TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     con.commit()
     con.close()
 
@@ -137,6 +146,59 @@ def parse_goals(value):
     except (TypeError, ValueError):
         return None
     return n if 0 <= n <= 99 else None
+
+
+MATCH_STAT_FIELDS = [
+    ("possession", "Possession", "%"),
+    ("shots", "Shots", ""),
+    ("shots_on_target", "Shots on Target", ""),
+    ("fouls", "Fouls", ""),
+    ("offsides", "Offsides", ""),
+    ("corner_kicks", "Corner Kicks", ""),
+    ("free_kicks", "Free Kicks", ""),
+    ("passes", "Passes", ""),
+    ("successful_passes", "Successful Passes", ""),
+    ("crosses", "Crosses", ""),
+    ("interceptions", "Interceptions", ""),
+    ("tackles", "Tackles", ""),
+    ("saves", "Saves", ""),
+]
+MATCH_STAT_KEYS = {k for k, _, _ in MATCH_STAT_FIELDS}
+
+
+def sanitize_stats(raw_json):
+    """Validate a client-submitted 'stats_json' blob (from the screenshot
+    scanner): only known keys, only [home, away] pairs of small ints/floats.
+    Returns a compact JSON string, or None if nothing usable survives -
+    this is best-effort bonus data, never required for the match to save."""
+    if not raw_json:
+        return None
+    try:
+        data = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    clean = {}
+    for key, val in data.items():
+        if key not in MATCH_STAT_KEYS:
+            continue
+        if not isinstance(val, (list, tuple)) or len(val) != 2:
+            continue
+        pair = []
+        for v in val:
+            try:
+                n = float(v)
+            except (TypeError, ValueError):
+                pair = None
+                break
+            if not (0 <= n <= 100):
+                pair = None
+                break
+            pair.append(n)
+        if pair:
+            clean[key] = pair
+    return json.dumps(clean) if clean else None
 
 
 def get_tournament(db, tid):
@@ -546,14 +608,23 @@ def tournament(tid):
     fixtures_played = sum(1 for f in fixture_rows if f["match_id"] is not None)
     title_race = build_title_race(table, fixture_rows, match_count)
     awards = build_awards(table, matches) if match_count else []
-    matches = [dict(m, tag=match_tag(m["home_goals"], m["away_goals"])) for m in matches]
+    def _with_extras(m):
+        stats = None
+        if m["stats_json"]:
+            try:
+                stats = json.loads(m["stats_json"])
+            except ValueError:
+                stats = None
+        return dict(m, tag=match_tag(m["home_goals"], m["away_goals"]), stats=stats)
+
+    matches = [_with_extras(m) for m in matches]
     vibe = tournament_vibe(tid, len(table))
     return render_template(
         "tournament.html", t=t, table=table, teams=teams_sorted, matches=matches,
         match_count=match_count, scorers=scorers, best_defence=best_defence,
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
         fixtures_played=fixtures_played, title_race=title_race, awards=awards,
-        vibe=vibe,
+        vibe=vibe, stat_fields=MATCH_STAT_FIELDS,
     )
 
 
@@ -586,10 +657,11 @@ def add_match(tid):
     if valid != 2:
         flash("Invalid teams for this tournament.", "error")
         return redirect(url_for("tournament", tid=tid))
+    stats_json = sanitize_stats(request.form.get("stats_json"))
     cur = db.execute(
-        """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (tid, home_id, away_id, hg, ag, now_str()),
+        """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at, stats_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (tid, home_id, away_id, hg, ag, now_str(), stats_json),
     )
     # if this pair has a pending fixture, mark it as played
     db.execute(
@@ -661,10 +733,11 @@ def fixture_result(fid):
         if hg is None or ag is None:
             flash("Goals must be whole numbers between 0 and 99.", "error")
         else:
+            stats_json = sanitize_stats(request.form.get("stats_json"))
             cur = db.execute(
-                """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (tid, f["home_id"], f["away_id"], hg, ag, now_str()),
+                """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at, stats_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (tid, f["home_id"], f["away_id"], hg, ag, now_str(), stats_json),
             )
             db.execute("UPDATE fixtures SET match_id = ? WHERE id = ?", (cur.lastrowid, fid))
             db.commit()
@@ -697,6 +770,36 @@ def delete_match(mid):
         db.execute("DELETE FROM matches WHERE id = ?", (mid,))
         db.commit()
         flash("Result deleted. Table updated.", "ok")
+    return redirect(url_for("tournament", tid=t["id"]))
+
+
+@app.route("/match/<int:mid>/edit", methods=["POST"])
+@admin_required
+def edit_match(mid):
+    """Correct an already-saved result - the safety net for when the
+    screenshot scanner (or a fat thumb) got the score wrong."""
+    db = get_db()
+    m = db.execute("SELECT * FROM matches WHERE id = ?", (mid,)).fetchone()
+    if m is None:
+        abort(404)
+    t = get_tournament(db, m["tournament_id"])
+    if t["status"] != "ongoing":
+        flash("Reopen the tournament before editing results.", "error")
+        return redirect(url_for("tournament", tid=t["id"]))
+    hg = parse_goals(request.form.get("home_goals"))
+    ag = parse_goals(request.form.get("away_goals"))
+    if hg is None or ag is None:
+        flash("Goals must be whole numbers between 0 and 99.", "error")
+        return redirect(url_for("tournament", tid=t["id"]))
+    stats_json = sanitize_stats(request.form.get("stats_json"))
+    if stats_json is None:
+        stats_json = m["stats_json"]  # keep existing stats if none resubmitted
+    db.execute(
+        "UPDATE matches SET home_goals = ?, away_goals = ?, stats_json = ? WHERE id = ?",
+        (hg, ag, stats_json, mid),
+    )
+    db.commit()
+    flash("Result corrected. Table updated.", "ok")
     return redirect(url_for("tournament", tid=t["id"]))
 
 
@@ -982,6 +1085,20 @@ button.small{padding:4px 10px;font-size:.8rem}
 .h2h-bar .a{background:var(--accent)}.h2h-bar .d{background:#9aa6bd}.h2h-bar .b{background:var(--blue)}
 @media(max-width:640px){.row2{grid-template-columns:1fr}.vsbig{text-align:center;padding:0}}
 @media(prefers-reduced-motion:reduce){.champ,.flame{animation:none}}
+.scan-widget{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}
+.scan-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:8px;background:#2a3858;color:var(--text);cursor:pointer;font-size:.85rem;border:1px dashed var(--blue)}
+.scan-btn input{display:none}
+.scan-status{font-size:.8rem;color:var(--muted)}
+.scan-preview{background:#0e1626;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:6px;font-size:.8rem}
+.scan-preview .warn{color:var(--gold)}
+.statrow{display:grid;grid-template-columns:44px 1fr 44px;gap:8px;align-items:center;margin:3px 0}
+.statrow .bar2{height:6px;background:#1b2640;border-radius:4px;overflow:hidden;display:flex}
+.statrow .bar2 .l{background:var(--accent)}.statrow .bar2 .r{background:var(--blue)}
+.fx-scan{background:none;border:0;cursor:pointer;color:var(--muted);font-size:.9rem;padding:0 4px}
+.fx-scan input{display:none}
+.stats-toggle{font-size:.72rem;color:var(--blue);cursor:pointer;background:none;border:0;padding:0;margin-left:8px}
+.edit-row{display:flex;gap:6px;align-items:center}
+.edit-row input[type=number]{width:52px;padding:4px 6px;text-align:center}
 </style>
 </head>
 <body>
@@ -1042,6 +1159,161 @@ button.small{padding:4px 10px;font-size:.8rem}
       setTimeout(launchConfetti, 300);
     }
   }
+})();
+</script>
+<script>
+/* --------------------------------------------------------------------
+   eFootball screenshot scanner.
+   Runs OCR entirely in the browser (Tesseract.js, loaded on first use
+   from a CDN - nothing to install server-side, no new Python deps).
+   It only ever PRE-FILLS the normal, always-editable number inputs, so
+   a misread is just a wrong number the admin can fix before saving (or
+   afterwards, via the "Edit" control on a saved result).
+-------------------------------------------------------------------- */
+window.EFOOTBALL_SCAN = (function () {
+  var tesseractPromise = null;
+
+  function ensureTesseract() {
+    if (window.Tesseract) return Promise.resolve();
+    if (tesseractPromise) return tesseractPromise;
+    tesseractPromise = new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('Could not load the OCR engine (are you offline?)')); };
+      document.head.appendChild(s);
+    });
+    return tesseractPromise;
+  }
+
+  // [stats key, regex that matches the OCR label, display suffix]
+  var STAT_LABELS = [
+    ['possession', /possession/i],
+    ['shots_on_target', /shots\s*on\s*target/i],
+    ['shots', /^shots$/i],
+    ['fouls', /fouls/i],
+    ['offsides', /offside/i],
+    ['corner_kicks', /corner/i],
+    ['free_kicks', /free\s*kick/i],
+    ['successful_passes', /successful\s*pass/i],
+    ['passes', /^passes$/i],
+    ['crosses', /crosses/i],
+    ['interceptions', /intercept/i],
+    ['tackles', /tackles/i],
+    ['saves', /saves/i]
+  ];
+
+  function parseText(text) {
+    var lines = text.split('\n').map(function (l) { return l.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+    var stats = {};
+    var statLineIdx = -1;
+    lines.forEach(function (line, i) {
+      var m = line.match(/^(\d{1,3})\s*%?\s+([A-Za-z][A-Za-z ]{2,}?)\s+(\d{1,3})\s*%?$/);
+      if (!m) return;
+      var label = m[2].trim().toLowerCase();
+      for (var k = 0; k < STAT_LABELS.length; k++) {
+        if (STAT_LABELS[k][1].test(label) && !stats[STAT_LABELS[k][0]]) {
+          stats[STAT_LABELS[k][0]] = [parseInt(m[1], 10), parseInt(m[3], 10)];
+          if (statLineIdx === -1) statLineIdx = i;
+          break;
+        }
+      }
+    });
+    // The scoreline sits above the stats block and has a team name
+    // (some letters) plus two short numbers on the same OCR line.
+    var headerEnd = statLineIdx === -1 ? lines.length : statLineIdx;
+    var score = null;
+    for (var i = 0; i < headerEnd; i++) {
+      if (!/[A-Za-z]{3,}/.test(lines[i])) continue;
+      var nums = lines[i].match(/\b\d{1,2}\b/g);
+      if (nums && nums.length >= 2) {
+        score = [parseInt(nums[0], 10), parseInt(nums[nums.length - 1], 10)];
+        break;
+      }
+    }
+    return { score: score, stats: stats };
+  }
+
+  function renderPreview(container, stats) {
+    if (!container) return;
+    var hasAny = Object.keys(stats).length > 0;
+    container.innerHTML = hasAny
+      ? '<div class="scan-preview"><strong style="font-size:.8rem">Also picked up from the screenshot:</strong><br>' +
+        Object.keys(stats).map(function (k) {
+          return '<span class="muted" style="font-size:.75rem">' + k.replace(/_/g, ' ') + ': ' +
+            stats[k][0] + ' - ' + stats[k][1] + '</span>';
+        }).join(' &middot; ') +
+        '<div class="warn" style="margin-top:6px;font-size:.75rem">Double-check the score fields above - OCR can misread digits.</div></div>'
+      : '';
+  }
+
+  function setStatus(widget, text) {
+    if (!widget) return;
+    var status = widget.querySelector('.scan-status');
+    if (!status) {
+      status = document.createElement('span');
+      status.className = 'scan-status';
+      widget.appendChild(status);
+    }
+    status.textContent = text;
+  }
+
+  function handle(inputEl) {
+    var file = inputEl.files && inputEl.files[0];
+    if (!file) return;
+    var form = inputEl.closest('form');
+    if (!form) return;
+    var widget = inputEl.closest('.scan-widget');
+    var compact = inputEl.closest('.fx-scan'); // tight inline fixture row
+    var label = compact || (widget ? widget.querySelector('.scan-btn') : null);
+    var originalLabelHTML = label ? label.innerHTML : null;
+
+    if (widget) setStatus(widget, 'Reading screenshot…');
+    else if (label) label.innerHTML = '&#8987;';
+
+    ensureTesseract()
+      .then(function () { return Tesseract.recognize(file, 'eng'); })
+      .then(function (result) {
+        var parsed = parseText((result && result.data && result.data.text) || '');
+        var hg = form.querySelector('[name=home_goals]');
+        var ag = form.querySelector('[name=away_goals]');
+        var ok = false;
+        if (parsed.score && hg && ag) {
+          hg.value = parsed.score[0];
+          ag.value = parsed.score[1];
+          ok = true;
+        }
+        var hidden = form.querySelector('input[name=stats_json]');
+        if (!hidden) {
+          hidden = document.createElement('input');
+          hidden.type = 'hidden';
+          hidden.name = 'stats_json';
+          form.appendChild(hidden);
+        }
+        if (Object.keys(parsed.stats).length) hidden.value = JSON.stringify(parsed.stats);
+
+        if (widget) {
+          setStatus(widget, ok ? '✅ Score auto-filled - please double-check it!' : '⚠️ Could not read a score - enter it manually.');
+          var area = form.querySelector('.scan-result-area');
+          if (!area) {
+            area = document.createElement('div');
+            area.className = 'scan-result-area';
+            widget.insertAdjacentElement('afterend', area);
+          }
+          renderPreview(area, parsed.stats);
+        } else if (label) {
+          label.innerHTML = ok ? '&#9989;' : '&#9888;&#65039;';
+          setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
+        }
+      })
+      .catch(function (err) {
+        if (widget) setStatus(widget, '⚠️ Scan failed - enter the score manually.');
+        else if (label) { label.innerHTML = '&#9888;&#65039;'; setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000); }
+        console.error(err);
+      });
+  }
+
+  return { handle: handle };
 })();
 </script>
 </body>
@@ -1261,6 +1533,12 @@ button.small{padding:4px 10px;font-size:.8rem}
 {% if is_admin() and t['status'] == 'ongoing' %}
 <h2>Add match result</h2>
 <form method="post" action="{{ url_for('add_match', tid=t['id']) }}" class="card">
+  <div class="scan-widget">
+    <label class="scan-btn">&#128247; Scan match screenshot
+      <input type="file" accept="image/*" onchange="EFOOTBALL_SCAN.handle(this)">
+    </label>
+    <span class="muted" style="font-size:.78rem">Upload an eFootball result screen to auto-fill the score (and stats, if readable) below &mdash; always double-check the numbers before saving.</span>
+  </div>
   <div class="row">
     <div><label for="home_id">Home team</label>
       <select id="home_id" name="home_id" required>
@@ -1319,6 +1597,9 @@ button.small{padding:4px 10px;font-size:.8rem}
           <input type="number" name="home_goals" min="0" max="99" value="0" required aria-label="Home goals">
           <span class="vs">-</span>
           <input type="number" name="away_goals" min="0" max="99" value="0" required aria-label="Away goals">
+          <label class="fx-scan" title="Scan screenshot to auto-fill this score">&#128247;
+            <input type="file" accept="image/*" onchange="EFOOTBALL_SCAN.handle(this)">
+          </label>
         </form>
         <span>{{ f['away_name']|emoji }} {{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <button class="small" type="submit" form="fx{{ f['id'] }}">Save</button>
@@ -1358,13 +1639,48 @@ button.small{padding:4px 10px;font-size:.8rem}
             <span class="score">{{ m['home_goals'] }} - {{ m['away_goals'] }}</span>
             <span>{{ m['away_name']|emoji }} {{ m['away_name'] }}</span>
             {% if m['tag'] %}<span class="tag">{{ m['tag'] }}</span>{% endif %}
-            <div class="muted" style="font-size:.75rem">{{ m['played_at'] }}</div>
+            <div class="muted" style="font-size:.75rem">
+              {{ m['played_at'] }}
+              {% if m['stats'] %}
+              <details style="display:inline">
+                <summary class="stats-toggle" style="display:inline-block">&#128202; Stats</summary>
+                <div class="scan-preview">
+                  {% for key, label, suffix in stat_fields %}
+                    {% if m['stats'][key] %}
+                    {% set home_v, away_v = m['stats'][key] %}
+                    {% set tot = (home_v + away_v) if (home_v + away_v) else 1 %}
+                    <div class="statrow">
+                      <span class="right">{{ home_v|round|int }}{{ suffix }}</span>
+                      <span class="bar2">
+                        <span class="l" style="width:{{ (home_v / tot * 100)|round|int }}%"></span>
+                        <span class="r" style="width:{{ (away_v / tot * 100)|round|int }}%"></span>
+                      </span>
+                      <span>{{ away_v|round|int }}{{ suffix }}</span>
+                    </div>
+                    <div class="muted" style="font-size:.65rem;text-align:center;margin-top:-4px">{{ label }}</div>
+                    {% endif %}
+                  {% endfor %}
+                </div>
+              </details>
+              {% endif %}
+            </div>
           </div>
           {% if is_admin() and t['status'] == 'ongoing' %}
-          <form method="post" action="{{ url_for('delete_match', mid=m['id']) }}"
-                onsubmit="return confirm('Delete this result?')">
-            <button class="danger small" type="submit">Delete</button>
-          </form>
+          <div style="display:flex;gap:6px;flex-shrink:0;align-items:flex-start">
+            <details>
+              <summary class="small" style="display:inline-block;padding:4px 10px;border-radius:8px;background:#2a3858;cursor:pointer;font-size:.8rem">Edit</summary>
+              <form method="post" action="{{ url_for('edit_match', mid=m['id']) }}" class="edit-row" style="margin-top:8px">
+                <input type="number" name="home_goals" min="0" max="99" value="{{ m['home_goals'] }}" required aria-label="Home goals">
+                <span class="vs">-</span>
+                <input type="number" name="away_goals" min="0" max="99" value="{{ m['away_goals'] }}" required aria-label="Away goals">
+                <button class="small" type="submit">Save</button>
+              </form>
+            </details>
+            <form method="post" action="{{ url_for('delete_match', mid=m['id']) }}"
+                  onsubmit="return confirm('Delete this result?')">
+              <button class="danger small" type="submit">Delete</button>
+            </form>
+          </div>
           {% endif %}
         </div>
         {% endfor %}
