@@ -18,6 +18,7 @@ Optional environment variables:
     EFOOTBALL_DB    -> path of the sqlite file (default: efootball.db next to app.py)
     PORT            -> port to run on (default 5000)
 """
+import hashlib
 import hmac
 import os
 import random
@@ -156,6 +157,27 @@ def parse_team_names(raw):
     return names
 
 
+def get_known_teams(db):
+    """Every team that has ever played, matched case-insensitively, with how
+    many tournaments they've been in and how many titles they've won -
+    powers the 'pick existing teams' list when creating a tournament."""
+    stats = {}
+    for r in db.execute("SELECT name FROM teams"):
+        key = r["name"].strip().lower()
+        if key not in stats:
+            stats[key] = {"name": r["name"], "tournaments": 0, "titles": 0}
+        stats[key]["tournaments"] += 1
+    for r in db.execute(
+        "SELECT winner_name FROM tournaments WHERE winner_name IS NOT NULL"
+    ):
+        key = r["winner_name"].strip().lower()
+        if key in stats:
+            stats[key]["titles"] += 1
+    return sorted(
+        stats.values(), key=lambda s: (-s["tournaments"], s["name"].lower())
+    )
+
+
 def generate_rounds(team_ids):
     """Single round-robin (circle method): every pair of teams meets exactly once.
     Returns a list of rounds; each round is a list of (home_id, away_id)."""
@@ -289,6 +311,42 @@ def compute_elo(db):
     return elo, names
 
 
+TEAM_EMOJIS = ["⚽", "🦁", "🐯", "🦅", "🐺", "🦈", "🐉", "🔥", "⭐", "🌟",
+               "👑", "🏹", "🛡️", "🥇", "🎯", "🚀", "💎", "🦂", "🐍", "🐻",
+               "🦍", "🐘", "🦏", "🦜", "🐊", "🦚", "🧨", "⚡", "🌪️", "🧊"]
+
+TOURNAMENT_VIBES = [
+    "Group of death", "Six-pointer showdown", "Winner takes bragging rights",
+    "Anyone's trophy to lose", "A proper relegation scrap",
+    "Form table says nothing", "Expect fireworks", "Classic grudge match energy",
+    "Table could flip any week", "The underdogs fancy this one",
+    "Statistically anyone's league", "High stakes, bigger egos",
+    "Every point matters from here", "Set the popcorn out for this one",
+    "Table doesn't lie, but it will change",
+]
+
+
+def team_emoji(name):
+    """Deterministic fun 'crest' for a team name, same name = same emoji,
+    case-insensitive, so it travels with a team across tournaments."""
+    key = (name or "").strip().lower()
+    if not key:
+        return "⚽"
+    h = int(hashlib.md5(key.encode("utf-8")).hexdigest(), 16)
+    return TEAM_EMOJIS[h % len(TEAM_EMOJIS)]
+
+
+def tournament_vibe(tid, team_count):
+    """A deterministic bit of flavour text for a tournament, just for fun."""
+    if not team_count:
+        return ""
+    h = int(hashlib.md5(f"{tid}:{team_count}".encode("utf-8")).hexdigest(), 16)
+    return TOURNAMENT_VIBES[h % len(TOURNAMENT_VIBES)]
+
+
+app.jinja_env.filters["emoji"] = team_emoji
+
+
 def match_tag(hg, ag):
     diff, total = abs(hg - ag), hg + ag
     if total == 0:
@@ -397,19 +455,34 @@ def index():
                   (SELECT COUNT(*) FROM matches WHERE tournament_id = t.id) AS match_count
            FROM tournaments t ORDER BY t.id DESC"""
     ).fetchall()
-    return render_template("index.html", tournaments=tournaments)
+    known_teams = get_known_teams(get_db())
+    return render_template(
+        "index.html", tournaments=tournaments, known_teams=known_teams
+    )
 
 
 @app.route("/tournament/new", methods=["POST"])
 @admin_required
 def create_tournament():
     name = " ".join(request.form.get("name", "").split())
-    team_names = parse_team_names(request.form.get("teams", ""))
+    # teams can come from two places: picked from previous tournaments
+    # (checkboxes) and/or freshly typed into the textarea - merge them,
+    # existing picks first, deduplicated case-insensitively.
+    existing_picks = [
+        " ".join(n.split()) for n in request.form.getlist("existing_teams") if n.strip()
+    ]
+    typed_names = parse_team_names(request.form.get("teams", ""))
+    seen, team_names = set(), []
+    for n in existing_picks + typed_names:
+        key = n.lower()
+        if n and key not in seen:
+            seen.add(key)
+            team_names.append(n)
     if not name:
         flash("Tournament name is required.", "error")
         return redirect(url_for("index"))
     if len(team_names) < 2:
-        flash("Add at least 2 different teams (one per line).", "error")
+        flash("Add at least 2 different teams (pick existing ones and/or type new ones).", "error")
         return redirect(url_for("index"))
     db = get_db()
     cur = db.execute(
@@ -474,11 +547,13 @@ def tournament(tid):
     title_race = build_title_race(table, fixture_rows, match_count)
     awards = build_awards(table, matches) if match_count else []
     matches = [dict(m, tag=match_tag(m["home_goals"], m["away_goals"])) for m in matches]
+    vibe = tournament_vibe(tid, len(table))
     return render_template(
         "tournament.html", t=t, table=table, teams=teams_sorted, matches=matches,
         match_count=match_count, scorers=scorers, best_defence=best_defence,
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
         fixtures_played=fixtures_played, title_race=title_race, awards=awards,
+        vibe=vibe,
     )
 
 
@@ -1011,14 +1086,95 @@ button.small{padding:4px 10px;font-size:.8rem}
 
 {% if is_admin() %}
 <h2>Create a new tournament</h2>
-<form method="post" action="{{ url_for('create_tournament') }}" class="card">
+<form method="post" action="{{ url_for('create_tournament') }}" class="card" id="new-tourney">
   <label for="name">Tournament name</label>
   <input id="name" name="name" placeholder="e.g. Season 1 - Champions League" required maxlength="80">
-  <div style="height:12px"></div>
-  <label for="teams">Teams (one per line, or comma separated)</label>
-  <textarea id="teams" name="teams" placeholder="Real Madrid&#10;Barcelona&#10;Liverpool&#10;Bayern" required></textarea>
+
+  {% if known_teams %}
+  <div style="height:16px"></div>
+  <label>Pick teams from previous tournaments ({{ known_teams|length }} known)</label>
+  <input type="text" id="team-filter" placeholder="&#128269; Filter teams..." style="margin-bottom:8px">
+  <div class="card" style="max-height:230px;overflow-y:auto;padding:10px 12px;background:#0e1626">
+    <div id="pick-list">
+      {% for kt in known_teams %}
+      <label class="pick-row" data-name="{{ kt['name']|lower }}"
+             style="display:flex;align-items:center;gap:8px;padding:5px 0;margin:0;cursor:pointer">
+        <input type="checkbox" name="existing_teams" value="{{ kt['name'] }}" style="width:auto">
+        <span>{{ kt['name']|emoji }} {{ kt['name'] }}</span>
+        {% if kt['titles'] %}<span class="trophy" title="{{ kt['titles'] }} title(s)">&#127942;{{ kt['titles'] }}</span>{% endif %}
+        <span class="muted" style="font-size:.75rem;margin-left:auto">{{ kt['tournaments'] }} tournament{{ '' if kt['tournaments'] == 1 else 's' }}</span>
+      </label>
+      {% endfor %}
+    </div>
+  </div>
+  <div style="display:flex;gap:14px;align-items:center;margin-top:2px">
+    <span class="muted" style="font-size:.8rem"><span id="pick-count">0</span> selected</span>
+    <a href="#" id="pick-clear" style="font-size:.8rem">Clear picks</a>
+  </div>
+  {% endif %}
+
+  <div style="height:16px"></div>
+  <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:10px">
+    <label for="teams" style="margin-bottom:0">New teams (one per line, or comma separated)</label>
+    <a href="#" id="surprise-me" style="font-size:.8rem;white-space:nowrap">&#127922; Surprise me</a>
+  </div>
+  <div style="height:4px"></div>
+  <textarea id="teams" name="teams" placeholder="Real Madrid&#10;Barcelona&#10;Liverpool&#10;Bayern"></textarea>
   <div class="actions"><button type="submit">Create tournament</button></div>
 </form>
+<script>
+(function(){
+  var form = document.getElementById('new-tourney');
+  if (!form) return;
+  var filter = document.getElementById('team-filter');
+  var countEl = document.getElementById('pick-count');
+  var clearLink = document.getElementById('pick-clear');
+  var boxes = form.querySelectorAll('input[name="existing_teams"]');
+
+  function updateCount(){
+    if (!countEl) return;
+    var n = 0;
+    boxes.forEach(function(b){ if (b.checked) n++; });
+    countEl.textContent = n;
+  }
+  boxes.forEach(function(b){ b.addEventListener('change', updateCount); });
+  updateCount();
+
+  if (filter) {
+    filter.addEventListener('input', function(){
+      var q = filter.value.trim().toLowerCase();
+      document.querySelectorAll('.pick-row').forEach(function(row){
+        row.style.display = row.getAttribute('data-name').indexOf(q) !== -1 ? 'flex' : 'none';
+      });
+    });
+  }
+  if (clearLink) {
+    clearLink.addEventListener('click', function(e){
+      e.preventDefault();
+      boxes.forEach(function(b){ b.checked = false; });
+      updateCount();
+    });
+  }
+
+  // "Surprise me": a squad of fun fictional club names, dropped straight
+  // into the new-teams box so nobody has to stare at a blank textarea.
+  var SQUADS = [
+    "Thunder United,Crimson Hawks,Iron Wolves,Sunset FC,Midnight Rovers,Phantom City,Golden Tigers,Blue Meteors",
+    "Shadow Strikers,Royal Falcons,Volcano FC,Silver Sharks,Night Owls United,Red Comets,Atlas Lions,Storm Riders",
+    "Copper Dragons,Frost Giants FC,Desert Scorpions,Emerald Kings,Neon Panthers,Steel Ravens,Solar Eagles,Lunar Wolves",
+    "Granite City,Velvet Jaguars,Obsidian United,Coral Reef FC,Arctic Foxes,Crimson Phoenix,Iron Bulls,Pacific Storm"
+  ];
+  var surprise = document.getElementById('surprise-me');
+  var teamsBox = document.getElementById('teams');
+  if (surprise && teamsBox) {
+    surprise.addEventListener('click', function(e){
+      e.preventDefault();
+      var squad = SQUADS[Math.floor(Math.random() * SQUADS.length)];
+      teamsBox.value = squad.split(',').join('\\n');
+    });
+  }
+})();
+</script>
 {% endif %}
 {% endblock %}""",
 
@@ -1032,6 +1188,7 @@ button.small{padding:4px 10px;font-size:.8rem}
       <span class="badge {{ t['status'] }}">{{ t['status']|capitalize }}</span>
       &nbsp;{{ table|length }} teams &middot; {{ match_count }} matches played
     </p>
+    {% if vibe %}<p class="muted" style="margin:2px 0 0;font-size:.85rem">&#127881; {{ vibe }}</p>{% endif %}
   </div>
 </div>
 
@@ -1085,7 +1242,7 @@ button.small{padding:4px 10px;font-size:.8rem}
   {% for r in table %}
     <tr class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
       <td class="pos">{{ r['pos'] }}{% if r['move'] > 0 %}<span class="up" title="Up since last result">&#9650;{{ r['move'] }}</span>{% elif r['move'] < 0 %}<span class="down" title="Down since last result">&#9660;{{ -r['move'] }}</span>{% endif %}</td>
-      <td class="team"><strong>{{ r['name'] }}</strong>
+      <td class="team">{{ r['name']|emoji }} <strong>{{ r['name'] }}</strong>
         {% if r['badge'] %}<span class="{{ 'flame' if r['badge'] == '🔥' else '' }}" title="{{ r['badge_tip'] }}">{{ r['badge'] }}</span>{% endif %}
         {% if r['title_status'] == 'clinched' %}<span title="Champions!">&#128081;</span>{% elif r['title_status'] == 'out' %}<span class="muted" title="Can no longer catch the leader">&#10006;</span>{% endif %}</td>
       <td>{{ r['p'] }}</td><td>{{ r['w'] }}</td><td>{{ r['d'] }}</td><td>{{ r['l'] }}</td>
@@ -1152,10 +1309,10 @@ button.small{padding:4px 10px;font-size:.8rem}
     <div class="fx-round">Round {{ round_no }}</div>
     {% for f in fx %}
     <div class="fx {{ 'done' if f['match_id'] else '' }}">
-      <span class="h">{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ f['ph'] }}%</span>{% endif %}{{ f['home_name'] }}</span>
+      <span class="h">{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ f['ph'] }}%</span>{% endif %}{{ f['home_name'] }} {{ f['home_name']|emoji }}</span>
       {% if f['match_id'] %}
         <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
-        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
+        <span>{{ f['away_name']|emoji }} {{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <span class="badge completed" style="background:#12301f;color:#9be6b8">Played</span>
       {% elif is_admin() and t['status'] == 'ongoing' %}
         <form method="post" action="{{ url_for('fixture_result', fid=f['id']) }}" id="fx{{ f['id'] }}">
@@ -1163,11 +1320,11 @@ button.small{padding:4px 10px;font-size:.8rem}
           <span class="vs">-</span>
           <input type="number" name="away_goals" min="0" max="99" value="0" required aria-label="Away goals">
         </form>
-        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
+        <span>{{ f['away_name']|emoji }} {{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <button class="small" type="submit" form="fx{{ f['id'] }}">Save</button>
       {% else %}
         <span class="vs">vs</span>
-        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
+        <span>{{ f['away_name']|emoji }} {{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <span class="muted" style="font-size:.8rem">Upcoming</span>
       {% endif %}
     </div>
@@ -1184,7 +1341,7 @@ button.small{padding:4px 10px;font-size:.8rem}
       {% for r in scorers[:8] %}
       <div style="margin-bottom:10px">
         <div style="display:flex;justify-content:space-between">
-          <span>{{ loop.index }}. {{ r['name'] }}</span><strong>{{ r['gf'] }}</strong></div>
+          <span>{{ loop.index }}. {{ r['name']|emoji }} {{ r['name'] }}</span><strong>{{ r['gf'] }}</strong></div>
         <div class="bar"><div style="width:{{ (r['gf'] / maxgf * 100)|round|int }}%"></div></div>
       </div>
       {% endfor %}
@@ -1197,9 +1354,9 @@ button.small{padding:4px 10px;font-size:.8rem}
         {% for m in matches %}
         <div class="match">
           <div style="flex:1">
-            <span>{{ m['home_name'] }}</span>
+            <span>{{ m['home_name']|emoji }} {{ m['home_name'] }}</span>
             <span class="score">{{ m['home_goals'] }} - {{ m['away_goals'] }}</span>
-            <span>{{ m['away_name'] }}</span>
+            <span>{{ m['away_name']|emoji }} {{ m['away_name'] }}</span>
             {% if m['tag'] %}<span class="tag">{{ m['tag'] }}</span>{% endif %}
             <div class="muted" style="font-size:.75rem">{{ m['played_at'] }}</div>
           </div>
@@ -1259,9 +1416,9 @@ button.small{padding:4px 10px;font-size:.8rem}
   {% for c in champions %}
     <tr>
       <td class="team"><a href="{{ url_for('tournament', tid=c['id']) }}">{{ c['name'] }}</a></td>
-      <td class="team"><span class="trophy">&#127942;</span> <strong>{{ c['winner_name'] }}</strong></td>
+      <td class="team"><span class="trophy">&#127942;</span> {{ c['winner_name']|emoji }} <strong>{{ c['winner_name'] }}</strong></td>
       <td>{{ c['winner_points'] }}</td>
-      <td class="team">{{ c['top_scorer_name'] }}</td>
+      <td class="team">{{ c['top_scorer_name']|emoji }} {{ c['top_scorer_name'] }}</td>
       <td>{{ c['top_scorer_goals'] }}</td>
       <td class="team muted">{{ c['finished_at'] }}</td>
     </tr>
@@ -1281,7 +1438,7 @@ button.small{padding:4px 10px;font-size:.8rem}
   {% for s in all_time %}
     <tr>
       <td class="pos">{{ loop.index }}</td>
-      <td class="team"><strong>{{ s['name'] }}</strong></td>
+      <td class="team">{{ s['name']|emoji }} <strong>{{ s['name'] }}</strong></td>
       <td>{% if s['titles'] %}<span class="trophy">&#127942;</span> {{ s['titles'] }}{% else %}0{% endif %}</td>
       <td>{{ s['scorer_awards'] }}</td>
       <td>{{ s['p'] }}</td><td>{{ s['w'] }}</td><td>{{ s['d'] }}</td><td>{{ s['l'] }}</td>
@@ -1306,13 +1463,13 @@ button.small{padding:4px 10px;font-size:.8rem}
     <div><label for="a">Team A</label>
       <select id="a" name="a" required>
         <option value="" disabled {{ 'selected' if not a }}>Select</option>
-        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == a }}>{{ n }}</option>{% endfor %}
+        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == a }}>{{ n|emoji }} {{ n }}</option>{% endfor %}
       </select></div>
     <div class="vsbig">VS</div>
     <div><label for="b">Team B</label>
       <select id="b" name="b" required>
         <option value="" disabled {{ 'selected' if not b }}>Select</option>
-        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == b }}>{{ n }}</option>{% endfor %}
+        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == b }}>{{ n|emoji }} {{ n }}</option>{% endfor %}
       </select></div>
   </div>
   <div class="actions"><button type="submit">Settle it &#9876;&#65039;</button></div>
@@ -1321,7 +1478,7 @@ button.small{padding:4px 10px;font-size:.8rem}
 {% if res %}
 <div class="card" style="margin-top:16px">
   <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
-    <strong>{{ res['an'] }}</strong><span class="muted">{{ res['total'] }} meeting{{ '' if res['total'] == 1 else 's' }}</span><strong>{{ res['bn'] }}</strong>
+    <strong>{{ res['an']|emoji }} {{ res['an'] }}</strong><span class="muted">{{ res['total'] }} meeting{{ '' if res['total'] == 1 else 's' }}</span><strong>{{ res['bn'] }} {{ res['bn']|emoji }}</strong>
   </div>
   {% if res['total'] %}
   <div class="h2h-bar">
