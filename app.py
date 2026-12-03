@@ -16,7 +16,7 @@ Optional environment variables:
     ADMIN_PASSWORD  -> if set, only logged-in admins can add/delete results
     SECRET_KEY      -> session secret (set this if you use ADMIN_PASSWORD)
     EFOOTBALL_DB    -> path of the sqlite file (default: efootball.db next to app.py)
-    PORT            -> port to run on (default 5000)
+    PORT            -> port to run on (default 8080)
 """
 import hashlib
 import hmac
@@ -1096,6 +1096,7 @@ button.small{padding:4px 10px;font-size:.8rem}
 .statrow .bar2 .l{background:var(--accent)}.statrow .bar2 .r{background:var(--blue)}
 .fx-scan{background:none;border:0;cursor:pointer;color:var(--muted);font-size:.9rem;padding:0 4px}
 .fx-scan input{display:none}
+.fx-scan-status{font-size:.65rem;color:var(--muted);display:block;max-width:90px;white-space:normal;line-height:1.2}
 .stats-toggle{font-size:.72rem;color:var(--blue);cursor:pointer;background:none;border:0;padding:0;margin-left:8px}
 .edit-row{display:flex;gap:6px;align-items:center}
 .edit-row input[type=number]{width:52px;padding:4px 6px;text-align:center}
@@ -1257,7 +1258,7 @@ window.EFOOTBALL_SCAN = (function () {
   ];
 
   function parseText(text) {
-    var lines = text.split('\n').map(function (l) { return l.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+    var lines = text.split('\\n').map(function (l) { return l.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
     var stats = {};
     var statLineIdx = -1;
     lines.forEach(function (line, i) {
@@ -1302,10 +1303,14 @@ window.EFOOTBALL_SCAN = (function () {
     return d.innerHTML;
   }
 
-  function renderPreview(container, stats, rawText, ok) {
+  function renderPreview(container, stats, rawText, ok, thumbDataUrl) {
     if (!container) return;
     var hasAny = Object.keys(stats).length > 0;
     var html = '<div class="scan-preview">';
+    if (thumbDataUrl) {
+      html += '<img src="' + thumbDataUrl + '" alt="Uploaded screenshot preview" ' +
+        'style="max-width:160px;max-height:90px;border-radius:6px;display:block;margin-bottom:8px">';
+    }
     if (hasAny) {
       html += '<strong style="font-size:.8rem">Also picked up from the screenshot:</strong><br>' +
         Object.keys(stats).map(function (k) {
@@ -1337,20 +1342,89 @@ window.EFOOTBALL_SCAN = (function () {
     status.textContent = text;
   }
 
+  function fmtSize(bytes) {
+    return bytes > 1024 * 1024
+      ? (bytes / (1024 * 1024)).toFixed(1) + ' MB'
+      : Math.round(bytes / 1024) + ' KB';
+  }
+
+  function setCompactStatus(label, text) {
+    if (!label) return;
+    var span = label.parentNode && label.parentNode.querySelector('.fx-scan-status');
+    if (!span) {
+      span = document.createElement('span');
+      span.className = 'fx-scan-status muted';
+      label.insertAdjacentElement('afterend', span);
+    }
+    span.textContent = text;
+  }
+
   function handle(inputEl) {
     var file = inputEl.files && inputEl.files[0];
-    if (!file) return;
     var form = inputEl.closest('form');
-    if (!form) return;
     var widget = inputEl.closest('.scan-widget');
     var compact = inputEl.closest('.fx-scan'); // tight inline fixture row
     var label = compact || (widget ? widget.querySelector('.scan-btn') : null);
     var originalLabelHTML = label ? label.innerHTML : null;
 
-    if (widget) setStatus(widget, 'Reading screenshot…');
+    // --- Step 1: confirm a file was actually picked, before anything else.
+    // This is deliberately separate from the OCR outcome below, so it's
+    // obvious whether the problem is "no file reached the browser" (e.g.
+    // the file picker was cancelled, or this onchange never fired) versus
+    // "the file arrived but OCR failed on it".
+    if (!file) {
+      if (widget) setStatus(widget, '⚠️ No image was selected.');
+      else setCompactStatus(label, 'No image selected');
+      return;
+    }
+    if (!form) {
+      if (widget) setStatus(widget, '⚠️ Internal error: could not find the form for this upload.');
+      return;
+    }
+    if (file.type && file.type.indexOf('image/') !== 0) {
+      if (widget) setStatus(widget, '⚠️ "' + file.name + '" is not an image file (' + (file.type || 'unknown type') + ').');
+      else setCompactStatus(label, 'Not an image file');
+      return;
+    }
+
+    var uploadedMsg = '📎 Image uploaded: ' + file.name + ' (' + fmtSize(file.size) + ')';
+    var area = null;
+    var thumbDataUrl = null;
+    if (widget) {
+      setStatus(widget, uploadedMsg);
+      area = form.querySelector('.scan-result-area');
+      if (!area) {
+        area = document.createElement('div');
+        area.className = 'scan-result-area';
+        widget.insertAdjacentElement('afterend', area);
+      }
+      // Immediate thumbnail, so you can visually confirm it's the right
+      // screenshot even before OCR has run on it. Re-shown after OCR
+      // finishes too (renderPreview re-includes it) so it doesn't vanish.
+      area.innerHTML = '<div class="scan-preview"><span class="muted" style="font-size:.78rem">Loading preview…</span></div>';
+    } else {
+      setCompactStatus(label, uploadedMsg);
+    }
+
+    var thumbReady = new Promise(function (resolve) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        thumbDataUrl = reader.result;
+        if (area) {
+          area.innerHTML = '<div class="scan-preview"><img src="' + thumbDataUrl +
+            '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block"></div>';
+        }
+        resolve();
+      };
+      reader.onerror = function () { resolve(); }; // non-fatal: just skip the thumbnail
+      reader.readAsDataURL(file);
+    });
+
+    // --- Step 2: hand off to OCR (once the thumbnail's started loading).
+    if (widget) setStatus(widget, uploadedMsg + ' — loading OCR engine…');
     else if (label) label.innerHTML = '&#8987;';
 
-    runOCR(file)
+    thumbReady.then(function () { return runOCR(file); })
       .then(function (result) {
         var rawText = (result && result.data && result.data.text) || '';
         var parsed = parseText(rawText);
@@ -1372,23 +1446,29 @@ window.EFOOTBALL_SCAN = (function () {
         if (Object.keys(parsed.stats).length) hidden.value = JSON.stringify(parsed.stats);
 
         if (widget) {
-          setStatus(widget, ok ? '✅ Score auto-filled - please double-check it!' : '⚠️ Could not read a score - enter it manually.');
-          var area = form.querySelector('.scan-result-area');
-          if (!area) {
-            area = document.createElement('div');
-            area.className = 'scan-result-area';
-            widget.insertAdjacentElement('afterend', area);
-          }
-          renderPreview(area, parsed.stats, rawText, ok);
+          setStatus(widget, uploadedMsg + ' — ' + (ok ? '✅ score auto-filled, please double-check it!' : '⚠️ could not read a score - enter it manually.'));
+          renderPreview(area, parsed.stats, rawText, ok, thumbDataUrl);
         } else if (label) {
           label.innerHTML = ok ? '&#9989;' : '&#9888;&#65039;';
+          setCompactStatus(label, ok ? 'Score read OK' : 'Could not read score');
           setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
         }
       })
       .catch(function (err) {
-        if (widget) setStatus(widget, '⚠️ Scan failed (' + (err && err.message ? err.message : 'unknown error') + ') - enter the score manually.');
-        else if (label) { label.innerHTML = '&#9888;&#65039;'; setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000); }
-        console.error(err);
+        var msg = err && err.message ? err.message : 'unknown error';
+        if (widget) {
+          setStatus(widget, uploadedMsg + ' — ⚠️ scan failed (' + msg + '). Enter the score manually.');
+          if (area) {
+            area.innerHTML = '<div class="scan-preview">' +
+              (thumbDataUrl ? '<img src="' + thumbDataUrl + '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block;margin-bottom:8px">' : '') +
+              '<span class="warn" style="font-size:.78rem">OCR step failed: ' + escapeHtml(msg) + '</span></div>';
+          }
+        } else if (label) {
+          label.innerHTML = '&#9888;&#65039;';
+          setCompactStatus(label, 'Scan failed: ' + msg);
+          setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
+        }
+        console.error('EFOOTBALL_SCAN failed:', err);
       });
   }
 
@@ -1913,4 +1993,4 @@ app.jinja_env.loader = DictLoader(TEMPLATES)
 init_db()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)), debug=False)
