@@ -326,7 +326,7 @@ def sanitize_stats(raw_json):
             except (TypeError, ValueError):
                 pair = None
                 break
-            if not (0 <= n <= 100):
+            if not (0 <= n <= (999 if key in ("passes", "successful_passes") else 100)):
                 pair = None
                 break
             pair.append(n)

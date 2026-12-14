@@ -48,9 +48,11 @@ window.EFOOTBALL_SCAN = (function () {
       if (!window.createImageBitmap) return file; // older browser: skip, use original
       return createImageBitmap(file).then(function (bitmap) {
         var canvas = document.createElement('canvas');
-        canvas.width = Math.round(bitmap.width * factor);
-        canvas.height = Math.round(bitmap.height * factor);
+        factor = Math.min(factor, 3200 / Math.max(bitmap.width, bitmap.height));
+        canvas.width = Math.max(1, Math.round(bitmap.width * factor));
+        canvas.height = Math.max(1, Math.round(bitmap.height * factor));
         canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        bitmap.close();
         return canvas;
       }).catch(function () { return file; });
     });
@@ -103,6 +105,7 @@ window.EFOOTBALL_SCAN = (function () {
       // "Pe 1 Offsides 0 Deve" - the useful part just needs to be FOUND
       // in the line, not be the whole line.
       var m = line.match(/(\d{1,3})\s*%?\s+([A-Za-z][A-Za-z ]{2,}?)\s+(\d{1,3})\s*%?/);
+      if (statLineIdx === -1 && /\b(possession|shots?|fouls?|offsides?|corner kicks?|free kicks?|passes|crosses|interceptions?|tackles?|saves?)\b/i.test(line)) statLineIdx = i;
       if (!m) return;
       var label = m[2].trim().toLowerCase();
       for (var k = 0; k < STAT_LABELS.length; k++) {
@@ -113,23 +116,51 @@ window.EFOOTBALL_SCAN = (function () {
         }
       }
     });
-    // The scoreline sits above the stats block and has a team name
-    // (some letters) plus two short numbers on the same OCR line.
-    var headerEnd = statLineIdx === -1 ? lines.length : statLineIdx;
-    var score = null;
-    for (var i = 0; i < headerEnd; i++) {
-      if (!/[A-Za-z]{3,}/.test(lines[i])) continue;
-      // No  here on purpose: the center "VS" icon on the scoreboard
-      // often gets misread as a stray letter glued to a digit (e.g. the
-      // "1" in "6 a1" has no word boundary before it), which would make
-      // a boundary-anchored match miss it entirely.
-      var nums = lines[i].match(/\d{1,2}/g);
-      if (nums && nums.length >= 2) {
-        score = [parseInt(nums[0], 10), parseInt(nums[nums.length - 1], 10)];
-        break;
+    var candidates = [];
+    var header = lines.slice(0, statLineIdx === -1 ? lines.length : statLineIdx);
+    header.forEach(function (line) {
+      if (/penalt|aggregate|\bagg\b|\b\d{1,2}:\d{2}\b|%|\d[/.]\d/i.test(line)) return;
+      // A score pair must be adjacent. Ignore shirt numbers and years in
+      // the surrounding team names, and reject lines with multiple pairs.
+      var explicit = /(?:^|\s)(\d{1,2})\s*[-–—]\s*(\d{1,2})(?=\s|$)/g;
+      var pair = explicit.test(line) ? explicit : /(?:^|\s)(\d{1,2})\s+(?:(?:vs\.?|v|a)\s*)?(\d{1,2})(?=\s|$)/gi;
+      pair.lastIndex = 0;
+      if (pair !== explicit && (line.match(/\b\d{1,2}\b/g) || []).length > 2) return;
+      var match;
+      while ((match = pair.exec(line))) {
+        var key = Number(match[1]) + '-' + Number(match[2]);
+        if (!candidates.includes(key)) candidates.push(key);
       }
-    }
+    });
+    var score = candidates.length === 1 ? candidates[0].split('-').map(Number) : null;
     return { score: score, stats: stats };
+  }
+
+  // Some screenshots produce one OCR line per scoreboard tile. Use word
+  // positions to reconstruct horizontal rows before trying the parser again.
+  function parseRecognition(data) {
+    var parsed = parseText(data.text || '');
+    var rows = [];
+    var words = (data.words || []).filter(function (word) { return word.bbox && word.text.trim(); });
+    function center(word) { return (word.bbox.y0 + word.bbox.y1) / 2; }
+    words.sort(function (a, b) { return center(a) - center(b); });
+    words.forEach(function (word) {
+      var row = rows[rows.length - 1];
+      var height = word.bbox.y1 - word.bbox.y0;
+      if (!row || center(word) - row.y > Math.min(height, row.height) * 0.55) {
+        row = { y: center(word), height: height, words: [] };
+        rows.push(row);
+      }
+      row.words.push(word);
+    });
+    var layout = parseText(rows.map(function (row) {
+      return row.words.sort(function (a, b) { return a.bbox.x0 - b.bbox.x0; })
+        .map(function (word) { return word.text; }).join(' ');
+    }).join('\n'));
+    if (parsed.score && layout.score && String(parsed.score) !== String(layout.score)) parsed.score = null;
+    else if (!parsed.score) parsed.score = layout.score;
+    parsed.stats = Object.assign(layout.stats, parsed.stats);
+    return parsed;
   }
 
   function escapeHtml(s) {
@@ -200,7 +231,7 @@ window.EFOOTBALL_SCAN = (function () {
     var widget = inputEl.closest('.scan-widget');
     var compact = inputEl.closest('.fx-scan'); // tight inline fixture row
     var label = compact || (widget ? widget.querySelector('.scan-btn') : null);
-    var originalLabelHTML = label ? label.innerHTML : null;
+
 
     // --- Step 1: confirm a file was actually picked, before anything else.
     // This is deliberately separate from the OCR outcome below, so it's
@@ -222,6 +253,18 @@ window.EFOOTBALL_SCAN = (function () {
       return;
     }
 
+    var scan = {};
+    form.activeScan = scan;
+    var previousStats = form.querySelector('input[name=stats_json]');
+    if (previousStats) previousStats.value = '';
+    var previousScore = form.scannedScore;
+    if (previousScore) {
+      ['home_goals', 'away_goals'].forEach(function (name, index) {
+        var field = form.elements.namedItem(name);
+        if (field && field.value === String(previousScore[index])) field.value = '';
+      });
+      form.scannedScore = null;
+    }
     var uploadedMsg = '📎 Image uploaded: ' + file.name + ' (' + fmtSize(file.size) + ')';
     var area = null;
     var thumbDataUrl = null;
@@ -245,7 +288,7 @@ window.EFOOTBALL_SCAN = (function () {
       var reader = new FileReader();
       reader.onload = function () {
         thumbDataUrl = reader.result;
-        if (area) {
+        if (area && form.activeScan === scan) {
           area.innerHTML = '<div class="scan-preview"><img src="' + thumbDataUrl +
             '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block"></div>';
         }
@@ -257,18 +300,20 @@ window.EFOOTBALL_SCAN = (function () {
 
     // --- Step 2: hand off to OCR (once the thumbnail's started loading).
     if (widget) setStatus(widget, uploadedMsg + ' — loading OCR engine…');
-    else if (label) label.innerHTML = '&#8987;';
+    else setCompactStatus(label, 'Reading screenshot…');
 
     thumbReady.then(function () { return runOCR(file); })
       .then(function (result) {
+        if (form.activeScan !== scan) return;
         var rawText = (result && result.data && result.data.text) || '';
-        var parsed = parseText(rawText);
+        var parsed = parseRecognition(result.data);
         var hg = form.querySelector('[name=home_goals]');
         var ag = form.querySelector('[name=away_goals]');
         var ok = false;
         if (parsed.score && hg && ag) {
           hg.value = parsed.score[0];
           ag.value = parsed.score[1];
+          form.scannedScore = parsed.score;
           ok = true;
         }
         var hidden = form.querySelector('input[name=stats_json]');
@@ -284,28 +329,25 @@ window.EFOOTBALL_SCAN = (function () {
           setStatus(widget, uploadedMsg + ' — ' + (ok ? '✅ score auto-filled, please double-check it!' : '⚠️ could not read a score - enter it manually.'));
           renderPreview(area, parsed.stats, rawText, ok, thumbDataUrl);
         } else if (label) {
-          label.innerHTML = ok ? '&#9989;' : '&#9888;&#65039;';
           setCompactStatus(label, ok ? 'Score read OK' : 'Could not read score');
-          setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
         }
       })
       .catch(function (err) {
+        if (form.activeScan !== scan) return;
         var msg = err && err.message ? err.message : 'unknown error';
         if (widget) {
           setStatus(widget, uploadedMsg + ' — ⚠️ scan failed (' + msg + '). Enter the score manually.');
-          if (area) {
+          if (area && form.activeScan === scan) {
             area.innerHTML = '<div class="scan-preview">' +
               (thumbDataUrl ? '<img src="' + thumbDataUrl + '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block;margin-bottom:8px">' : '') +
               '<span class="warn" style="font-size:.78rem">OCR step failed: ' + escapeHtml(msg) + '</span></div>';
           }
         } else if (label) {
-          label.innerHTML = '&#9888;&#65039;';
           setCompactStatus(label, 'Scan failed: ' + msg);
-          setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
         }
         console.error('EFOOTBALL_SCAN failed:', err);
       });
   }
 
-  return { handle: handle };
+  return { handle: handle, parseRecognition: parseRecognition };
 })();
