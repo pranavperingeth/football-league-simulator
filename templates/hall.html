@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Hall of Fame{% endblock %}
+{% block content %}
+<h1>&#127942; Hall of Fame</h1>
+<p class="sub">Champions and records from your leagues.</p>
+
+{% if records %}
+<h2>&#128220; Record books</h2>
+<div class="grid cols4">
+  {% for icon, title, who, sub in records %}
+  <div class="card stat award"><div class="label">{{ icon }} {{ title }}</div>
+    <div class="value">{{ who }}</div><div class="small">{{ sub }}</div></div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<h2>League winners</h2>
+<div class="card scroll" style="padding:6px 10px">
+{% if champions %}
+<table>
+  <thead><tr><th class="team">Tournament</th><th class="team">Champion</th><th>Pts</th>
+    <th class="team">Top scoring team</th><th>Goals</th><th class="team">Finished</th></tr></thead>
+  <tbody>
+  {% for c in champions %}
+    <tr>
+      <td class="team"><a href="{{ url_for('tournament', tid=c['id']) }}">{{ c['name'] }}</a></td>
+      <td class="team"><span class="trophy">&#127942;</span> {{ c['winner_name']|emoji }} <strong>{{ c['winner_name'] }}</strong></td>
+      <td>{{ c['winner_points'] }}</td>
+      <td class="team">{{ c['top_scorer_name']|emoji }} {{ c['top_scorer_name'] }}</td>
+      <td>{{ c['top_scorer_goals'] }}</td>
+      <td class="team muted">{{ c['finished_at'] }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted" style="padding:8px">No finished tournaments yet. Finish one from its page to record the winner.</p>{% endif %}
+</div>
+
+<h2>All-time team records</h2>
+<div class="card scroll" style="padding:6px 10px">
+{% if all_time %}
+<table>
+  <thead><tr><th>#</th><th class="team">Team</th><th>Titles</th><th>Top scorer awards</th>
+    <th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th title="Elo power rating, everyone starts at 1000">&#9889; Elo</th></tr></thead>
+  <tbody>
+  {% for s in all_time %}
+    <tr>
+      <td class="pos">{{ loop.index }}</td>
+      <td class="team">{{ s['name']|emoji }} <strong>{{ s['name'] }}</strong></td>
+      <td>{% if s['titles'] %}<span class="trophy">&#127942;</span> {{ s['titles'] }}{% else %}0{% endif %}</td>
+      <td>{{ s['scorer_awards'] }}</td>
+      <td>{{ s['p'] }}</td><td>{{ s['w'] }}</td><td>{{ s['d'] }}</td><td>{{ s['l'] }}</td>
+      <td>{{ s['gf'] }}</td><td>{{ s['ga'] }}</td><td><strong>{{ s['elo'] }}</strong></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted" style="padding:8px">No data yet.</p>{% endif %}
+</div>
+<p class="muted" style="font-size:.8rem">Teams are matched across tournaments by name (case-insensitive).
+  &#9889; Elo is a power rating built from results from your leagues: beat strong teams and it climbs, big wins move it more.</p>
+{% endblock %}

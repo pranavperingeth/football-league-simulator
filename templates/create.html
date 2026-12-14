@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Create a league{% endblock %}
+{% block content %}
+<div class="form-page">
+  <a class="back" href="{{ url_for('index') }}">← My leagues</a>
+  <h1>Create a league</h1>
+  <p class="sub">Add your teams to begin. Your join code appears on the new league page.</p>
+  <form class="card stack" method="post">
+    {{ csrf_field() }}
+    {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
+    <div><label for="name">League name</label><input id="name" name="name" required maxlength="80" value="{{ request.form.get('name', '') }}" placeholder="Weekend league"></div>
+    <div>
+      <label for="teams">Teams</label>
+      <textarea id="teams" name="teams" aria-describedby="teams-help" placeholder="Barcelona&#10;Inter Milan">{{ request.form.get('teams', '') }}</textarea>
+      <small id="teams-help" class="muted">Add at least two teams. Use a new line or comma between names.</small>
+    </div>
+    {% if known_teams %}
+      <details class="known-teams">
+        <summary>Pick teams from your leagues</summary>
+        <div class="choices">
+          {% for team in known_teams %}
+            <label><input name="existing_teams" type="checkbox" value="{{ team['name'] }}" {% if team['name'] in request.form.getlist('existing_teams') %}checked{% endif %}> {{ team['name'] }}</label>
+          {% endfor %}
+        </div>
+      </details>
+    {% endif %}
+    <div class="actions"><button type="submit">Create league</button><a class="btn secondary" href="{{ url_for('index') }}">Cancel</a></div>
+  </form>
+</div>
+{% endblock %}

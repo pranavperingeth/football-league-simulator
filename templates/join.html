@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Join a league{% endblock %}
+{% block content %}
+<div class="form-page">
+  <a class="back" href="{{ url_for('index') }}">← My leagues</a>
+  <h1>Join a league</h1>
+  <p class="sub">Enter the 10-character code shared by the league owner.</p>
+  <form class="card stack" method="post">
+    {{ csrf_field() }}
+    {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
+    <div><label for="code">Join code</label><input id="code" class="code-input" name="code" required maxlength="16" autocapitalize="characters" spellcheck="false" autocomplete="off" placeholder="ABCDE-23456"></div>
+    <button type="submit">Join league</button>
+  </form>
+</div>
+{% endblock %}

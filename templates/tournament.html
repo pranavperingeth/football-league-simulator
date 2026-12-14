@@ -1,0 +1,289 @@
+{% extends "base.html" %}
+{% block title %}{{ t['name'] }}{% endblock %}
+ {% block scripts %}
+  {% if t['status'] == 'completed' %}<script src="{{ url_for('static', filename='celebrate.js') }}" defer></script>{% endif %}
+  {% if role == 'owner' and t['status'] == 'ongoing' %}<script src="{{ url_for('static', filename='scanner.js') }}" defer></script>{% endif %}
+{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('index') }}">← My leagues</a>
+<div class="league-header">
+  <div>
+    <span class="badge {{ t['status'] }}">{{ 'Active' if t['status'] == 'ongoing' else 'Completed' }}</span>
+    <h1>{{ t['name'] }}</h1>
+    <p class="sub">{{ table|length }} teams · {{ member_count }} {{ 'member' if member_count == 1 else 'members' }} · {{ role|capitalize }}</p>
+  </div>
+  {% if invite %}
+    <details class="card invite">
+      <summary>Invite players</summary>
+      <label for="invite-code">Join code</label>
+      <div class="code-row">
+        <input id="invite-code" class="code-input" value="{{ invite['code'][:5] }}-{{ invite['code'][5:] }}" readonly>
+        <button type="button" class="secondary" data-copy="invite-code">Copy</button>
+      </div>
+      <p id="copy-status" class="muted" role="status"></p>
+      <form method="post" action="{{ url_for('rotate_invite', tid=t['id']) }}" onsubmit="return confirm('Replace the current join code? Existing members keep access.')">
+        {{ csrf_field() }}
+        <button type="submit" class="secondary small">Replace code</button>
+      </form>
+    </details>
+  {% endif %}
+</div>
+<nav class="section-nav" aria-label="League sections">
+  <a href="#standings">Standings</a><a href="#fixtures">Fixtures</a><a href="#results">Results</a>
+  {% if role == 'owner' and t['status'] == 'ongoing' %}<a href="#add-result">Add a result</a>{% endif %}
+  {% if role == 'owner' %}<a href="#manage">Manage</a>{% endif %}
+</nav>
+
+{% if t['status'] == 'completed' %}
+<div class="card champ" data-party="{{ t['id'] }}" onclick="launchConfetti()" title="Click for confetti!" style="border-color:#5a4a18;margin-bottom:16px">
+  <span class="trophy">&#127942;</span> <strong>Champion: {{ t['winner_name'] }}</strong>
+  <span class="muted">({{ t['winner_points'] }} pts)</span><br>
+  <span class="muted">Top scoring team: {{ t['top_scorer_name'] }} ({{ t['top_scorer_goals'] }} goals)
+  &middot; Finished {{ t['finished_at'] }}</span>
+</div>
+{% endif %}
+
+<div class="grid cols4">
+  <div class="card stat"><div class="label">Leader</div>
+    <div class="value">{% if match_count %}{{ table[0]['name'] }}{% else %}-{% endif %}</div>
+    <div class="small">{% if match_count %}{{ table[0]['pts'] }} pts{% endif %}</div></div>
+  <div class="card stat"><div class="label">Top scoring team</div>
+    <div class="value">{% if match_count %}{{ scorers[0]['name'] }}{% else %}-{% endif %}</div>
+    <div class="small">{% if match_count %}{{ scorers[0]['gf'] }} goals{% endif %}</div></div>
+  <div class="card stat"><div class="label">Best defence</div>
+    <div class="value">{% if best_defence %}{{ best_defence['name'] }}{% else %}-{% endif %}</div>
+    <div class="small">{% if best_defence %}{{ best_defence['ga'] }} conceded{% endif %}</div></div>
+  <div class="card stat"><div class="label">Matches played</div>
+    <div class="value">{{ match_count }}</div></div>
+</div>
+
+<h2 id="standings">Standings</h2>
+{% if title_race and t['status'] == 'ongoing' %}
+<div class="card race" style="margin-bottom:12px">
+  {% if title_race['clinched'] %}&#128081; <strong>{{ title_race['clinched'] }}</strong> have clinched the title. Nobody can catch them!
+  {% else %}&#127937; Title race: <strong>{{ title_race['alive'] }}</strong> teams can still win the league.{% endif %}
+</div>
+{% endif %}
+<div class="card scroll standings" tabindex="0" role="region" aria-labelledby="standings">
+<table>
+  <thead><tr>
+    <th>#</th><th class="team">Team</th><th>P</th><th>W</th><th>D</th><th>L</th>
+    <th>GF</th><th>GA</th><th>GD</th><th>Pts</th><th>Form</th>
+  </tr></thead>
+  <tbody>
+  {% for r in table %}
+    <tr class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
+      <td class="pos">{{ r['pos'] }}{% if r['move'] > 0 %}<span class="up" title="Up since last result">&#9650;{{ r['move'] }}</span>{% elif r['move'] < 0 %}<span class="down" title="Down since last result">&#9660;{{ -r['move'] }}</span>{% endif %}</td>
+      <td class="team">{{ r['name']|emoji }} <strong>{{ r['name'] }}</strong>
+        {% if r['badge'] %}<span class="{{ 'flame' if r['badge'] == '🔥' else '' }}" title="{{ r['badge_tip'] }}">{{ r['badge'] }}</span>{% endif %}
+        {% if r['title_status'] == 'clinched' %}<span title="Champions!">&#128081;</span>{% elif r['title_status'] == 'out' %}<span class="muted" title="Can no longer catch the leader">&#10006;</span>{% endif %}</td>
+      <td>{{ r['p'] }}</td><td>{{ r['w'] }}</td><td>{{ r['d'] }}</td><td>{{ r['l'] }}</td>
+      <td>{{ r['gf'] }}</td><td>{{ r['ga'] }}</td>
+      <td class="{{ 'pos-gd' if r['gd'] > 0 else ('neg-gd' if r['gd'] < 0 else '') }}">{{ '%+d'|format(r['gd']) if r['gd'] != 0 else 0 }}</td>
+      <td class="pts">{{ r['pts'] }}</td>
+      <td class="form">{% for f in r['form'] %}<span class="{{ f }}">{{ f }}</span>{% endfor %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="muted" style="font-size:.8rem">Win = 3 pts, draw = 1 pt. Ties are broken by goal difference, then goals scored.
+  &#128293; 3+ wins in a row &middot; &#129398; 3+ defeats in a row &middot; &#128737;&#65039; unbeaten in 5 &middot; &#9650;&#9660; movement since the last result.</p>
+
+{% if role == "owner" and t['status'] == 'ongoing' %}
+<h2 id="add-result">Add a result</h2>
+<form method="post" action="{{ url_for('add_match', tid=t['id']) }}" class="card">
+          {{ csrf_field() }}
+  <div class="scan-widget">
+    <label class="scan-btn">&#128247; Scan match screenshot
+      <input type="file" accept="image/*" aria-label="Scan match screenshot" onchange="EFOOTBALL_SCAN.handle(this)">
+    </label>
+    <span class="muted" style="font-size:.78rem">Upload an eFootball result screen to auto-fill the score (and stats, if readable) below &mdash; always double-check the numbers before saving.</span>
+  </div>
+  <div class="row">
+    <div><label for="home_id">Home team</label>
+      <select id="home_id" name="home_id" required>
+        <option value="" disabled selected>Select</option>
+        {% for x in teams %}<option value="{{ x['id'] }}">{{ x['name'] }}</option>{% endfor %}
+      </select></div>
+    <div><label for="home_goals">Goals</label>
+      <input id="home_goals" type="number" name="home_goals" min="0" max="99" value="0" required></div>
+    <div><label for="away_goals">Goals</label>
+      <input id="away_goals" type="number" name="away_goals" min="0" max="99" value="0" required></div>
+    <div><label for="away_id">Away team</label>
+      <select id="away_id" name="away_id" required>
+        <option value="" disabled selected>Select</option>
+        {% for x in teams %}<option value="{{ x['id'] }}">{{ x['name'] }}</option>{% endfor %}
+      </select></div>
+  </div>
+  <div class="actions"><button type="submit">Save result</button></div>
+</form>
+{% endif %}
+
+<h2 id="fixtures">Fixtures</h2>
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+    <span class="muted">
+      {% if fixtures_total %}{{ fixtures_played }} of {{ fixtures_total }} fixtures played
+      {% else %}No fixtures yet. Each pair of teams plays one game.{% endif %}
+    </span>
+    {% if role == "owner" and t['status'] == 'ongoing' %}
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <form method="post" action="{{ url_for('generate_fixtures', tid=t['id']) }}"
+            {% if fixtures_total %}onsubmit="return confirm('Regenerate fixtures? Unplayed fixtures will be reshuffled; played results are kept.')"{% endif %}>
+          {{ csrf_field() }}
+        <button type="submit">{% if fixtures_total %}Regenerate{% else %}Generate fixtures{% endif %}</button></form>
+      {% if fixtures_total %}
+      <form method="post" action="{{ url_for('clear_fixtures', tid=t['id']) }}"
+            onsubmit="return confirm('Remove all fixtures? Played results are kept.')">
+          {{ csrf_field() }}
+        <button class="secondary" type="submit">Clear</button></form>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+  {% if fixtures_total and fixtures_played < fixtures_total %}
+  <div class="muted" style="font-size:.75rem;margin-top:8px">&#128302; The % next to upcoming fixtures is each team's Elo win chance, based on results in this league.</div>
+  {% endif %}
+  {% for round_no, fx in rounds %}
+  <div style="margin-top:16px">
+    <div class="fx-round">Round {{ round_no }}</div>
+    {% for f in fx %}
+    <div class="fx {{ 'done' if f['match_id'] else '' }}">
+      <span class="h">{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ f['ph'] }}%</span>{% endif %}{{ f['home_name'] }}</span>
+      {% if f['match_id'] %}
+        <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
+        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
+        <span class="badge completed" style="background:#12301f;color:#9be6b8">Played</span>
+      {% elif role == "owner" and t['status'] == 'ongoing' %}
+        <form method="post" action="{{ url_for('fixture_result', fid=f['id']) }}" id="fx{{ f['id'] }}">
+          {{ csrf_field() }}
+          <input type="number" name="home_goals" min="0" max="99" value="0" required aria-label="Home goals">
+          <span class="vs">-</span>
+          <input type="number" name="away_goals" min="0" max="99" value="0" required aria-label="Away goals">
+          <label class="fx-scan" title="Scan screenshot to auto-fill this score">&#128247;
+            <input type="file" accept="image/*" aria-label="Scan match screenshot" onchange="EFOOTBALL_SCAN.handle(this)">
+          </label>
+        </form>
+        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
+        <button class="small" type="submit" form="fx{{ f['id'] }}">Save</button>
+      {% else %}
+        <span class="vs">vs</span>
+        <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
+        <span class="muted" style="font-size:.8rem">Upcoming</span>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</div>
+
+<div class="grid cols2">
+  <div>
+    <h2>Top scoring teams</h2>
+    <div class="card">
+      {% set maxgf = scorers[0]['gf'] if scorers and scorers[0]['gf'] > 0 else 1 %}
+      {% for r in scorers[:8] %}
+      <div style="margin-bottom:10px">
+        <div style="display:flex;justify-content:space-between">
+          <span>{{ loop.index }}. {{ r['name']|emoji }} {{ r['name'] }}</span><strong>{{ r['gf'] }}</strong></div>
+        <div class="bar"><div style="width:{{ (r['gf'] / maxgf * 100)|round|int }}%"></div></div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  <div>
+    <h2 id="results">Results</h2>
+    <div class="card">
+      {% if matches %}
+        {% for m in matches %}
+        <div class="match">
+          <div style="flex:1">
+            <span>{{ m['home_name']|emoji }} {{ m['home_name'] }}</span>
+            <span class="score">{{ m['home_goals'] }} - {{ m['away_goals'] }}</span>
+            <span>{{ m['away_name']|emoji }} {{ m['away_name'] }}</span>
+            {% if m['tag'] %}<span class="tag">{{ m['tag'] }}</span>{% endif %}
+            <div class="muted" style="font-size:.75rem">
+              {{ m['played_at'] }}
+              {% if m['stats'] %}
+              <details style="display:inline">
+                <summary class="stats-toggle" style="display:inline-block">&#128202; Stats</summary>
+                <div class="scan-preview">
+                  {% for key, label, suffix in stat_fields %}
+                    {% if m['stats'][key] %}
+                    {% set home_v, away_v = m['stats'][key] %}
+                    {% set tot = (home_v + away_v) if (home_v + away_v) else 1 %}
+                    <div class="statrow">
+                      <span class="right">{{ home_v|round|int }}{{ suffix }}</span>
+                      <span class="bar2">
+                        <span class="l" style="width:{{ (home_v / tot * 100)|round|int }}%"></span>
+                        <span class="r" style="width:{{ (away_v / tot * 100)|round|int }}%"></span>
+                      </span>
+                      <span>{{ away_v|round|int }}{{ suffix }}</span>
+                    </div>
+                    <div class="muted" style="font-size:.65rem;text-align:center;margin-top:-4px">{{ label }}</div>
+                    {% endif %}
+                  {% endfor %}
+                </div>
+              </details>
+              {% endif %}
+            </div>
+          </div>
+          {% if role == "owner" and t['status'] == 'ongoing' %}
+          <div style="display:flex;gap:6px;flex-shrink:0;align-items:flex-start">
+            <details>
+              <summary class="summary-action">Edit</summary>
+              <form method="post" action="{{ url_for('edit_match', mid=m['id']) }}" class="edit-row" style="margin-top:8px">
+          {{ csrf_field() }}
+                <input type="number" name="home_goals" min="0" max="99" value="{{ m['home_goals'] }}" required aria-label="Home goals">
+                <span class="vs">-</span>
+                <input type="number" name="away_goals" min="0" max="99" value="{{ m['away_goals'] }}" required aria-label="Away goals">
+                <button class="small" type="submit">Save</button>
+              </form>
+            </details>
+            <form method="post" action="{{ url_for('delete_match', mid=m['id']) }}"
+                  onsubmit="return confirm('Delete this result?')">
+          {{ csrf_field() }}
+              <button class="danger small" type="submit">Delete</button>
+            </form>
+          </div>
+          {% endif %}
+        </div>
+        {% endfor %}
+      {% else %}<span class="muted">No matches played yet.</span>{% endif %}
+    </div>
+  </div>
+</div>
+
+{% if awards %}
+<h2>&#127941; Fun awards</h2>
+<div class="grid cols4">
+  {% for icon, title, who, sub in awards %}
+  <div class="card stat award"><div class="label">{{ icon }} {{ title }}</div>
+    <div class="value">{{ who }}</div><div class="small">{{ sub }}</div></div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if role == "owner" %}
+<details class="card manage" id="manage">
+<summary>Manage league</summary>
+<div class="actions">
+  {% if t['status'] == 'ongoing' %}
+  <form method="post" action="{{ url_for('finish_tournament', tid=t['id']) }}"
+        onsubmit="return confirm('Finish the tournament and save the champion and top scoring team?')">
+          {{ csrf_field() }}
+    <button type="submit">&#127942; Finish league</button></form>
+  {% else %}
+  <form method="post" action="{{ url_for('reopen_tournament', tid=t['id']) }}">
+          {{ csrf_field() }}
+    <button class="secondary" type="submit">Reopen league</button></form>
+  {% endif %}
+  <form method="post" action="{{ url_for('delete_tournament', tid=t['id']) }}"
+        onsubmit="return confirm('Delete this whole tournament and all its results?')">
+          {{ csrf_field() }}
+    <button class="danger" type="submit">Delete league</button></form>
+</div>
+</details>
+{% endif %}
+{% endblock %}

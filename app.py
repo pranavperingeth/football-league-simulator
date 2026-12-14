@@ -1,42 +1,78 @@
-"""
-eFootball League Manager
-------------------------
-Flask + SQLite (no extra database setup needed).
-
-Run:
-    pip install flask
-    python app.py
-Open http://localhost:5000
-
-Fun extras (streak flames, position arrows, awards, title race, Elo win
-chances, confetti, head-to-head, record books) are all computed on the fly
-from the existing tables, so there are NO schema changes and nothing to migrate.
-
-Optional environment variables:
-    ADMIN_PASSWORD  -> if set, only logged-in admins can add/delete results
-    SECRET_KEY      -> session secret (set this if you use ADMIN_PASSWORD)
-    EFOOTBALL_DB    -> path of the sqlite file (default: efootball.db next to app.py)
-    PORT            -> port to run on (default 8080)
-"""
+"""Flask and SQLite application for managing private eFootball leagues."""
 import hashlib
 import hmac
 import json
 import os
 import random
+import re
+import secrets
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import wraps
+from time import time
+from urllib.parse import urlsplit
+
+import click
 
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
                    session, url_for)
-from jinja2 import DictLoader
+from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("EFOOTBALL_DB", os.path.join(BASE_DIR, "efootball.db"))
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "change-this-secret-key")
+secure_cookies = os.environ.get("EFOOTBALL_SECURE_COOKIES") == "1"
+secret_key = os.environ.get("SECRET_KEY")
+if secure_cookies and (not secret_key or len(secret_key) < 32):
+    raise RuntimeError("Set a random SECRET_KEY of at least 32 characters for HTTPS deployment.")
+app.config.update(
+    SECRET_KEY=secret_key or secrets.token_hex(32),
+    SESSION_COOKIE_NAME="efootball_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=secure_cookies,
+    PERMANENT_SESSION_LIFETIME=timedelta(days=14),
+    MAX_CONTENT_LENGTH=128 * 1024,
+    PYTHONANYWHERE=os.environ.get("EFOOTBALL_PYTHONANYWHERE") == "1",
+)
+EMAIL_PATTERN = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(32))
+
+google_client_id = os.environ.get("GOOGLE_CLIENT_ID")
+google_client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
+google_redirect_uri = os.environ.get("GOOGLE_REDIRECT_URI")
+google_client = None
+google_errors = ()
+if any((google_client_id, google_client_secret, google_redirect_uri)):
+    if not all((google_client_id, google_client_secret, google_redirect_uri)):
+        raise RuntimeError("Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI together.")
+    redirect_uri = urlsplit(google_redirect_uri)
+    https = redirect_uri.scheme == "https"
+    local_http = redirect_uri.scheme == "http" and redirect_uri.hostname in {"localhost", "127.0.0.1"}
+    if not (
+        (https or (local_http and not secure_cookies))
+        and redirect_uri.hostname
+        and redirect_uri.path == "/auth/google/callback"
+        and not (redirect_uri.username or redirect_uri.password or redirect_uri.query or redirect_uri.fragment)
+    ):
+        raise RuntimeError("Use the app's full /auth/google/callback URL, with HTTPS outside local development.")
+
+    from authlib.common.errors import AuthlibBaseError
+    from authlib.integrations.flask_client import OAuth
+    from joserfc.errors import JoseError
+    from requests import RequestException
+
+    google_errors = (AuthlibBaseError, JoseError, RequestException)
+    google_client = OAuth(app).register(
+        "google",
+        client_id=google_client_id,
+        client_secret=google_client_secret,
+        server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+        client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256", "default_timeout": 10},
+    )
+
 
 # ----------------------------------------------------------------------------
 # Database
@@ -82,26 +118,57 @@ CREATE TABLE IF NOT EXISTS fixtures (
     match_id INTEGER REFERENCES matches(id) ON DELETE SET NULL,
     CHECK (home_id != away_id)
 );
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS google_accounts (
+    subject TEXT PRIMARY KEY NOT NULL,
+    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS league_memberships (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+    PRIMARY KEY (user_id, tournament_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS league_one_owner
+    ON league_memberships(tournament_id) WHERE role = 'owner';
+CREATE INDEX IF NOT EXISTS memberships_by_league ON league_memberships(tournament_id);
+
+CREATE TABLE IF NOT EXISTS league_invites (
+    tournament_id INTEGER PRIMARY KEY REFERENCES tournaments(id) ON DELETE CASCADE,
+    code TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    window INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (action, actor, window)
+);
+CREATE INDEX IF NOT EXISTS attempts_by_window ON attempts(window);
 """
 
 
 def init_db():
-    con = sqlite3.connect(DB_PATH)
-    con.executescript(SCHEMA)
-    # matches.stats_json is new - add it for DBs created before this column
-    # existed (CREATE TABLE IF NOT EXISTS won't add a column to an existing
-    # table, so this ALTER is the migration for upgraders).
-    try:
-        con.execute("ALTER TABLE matches ADD COLUMN stats_json TEXT")
-    except sqlite3.OperationalError:
-        pass  # column already exists
-    con.commit()
+    with sqlite3.connect(DB_PATH, timeout=15) as con:
+        con.executescript(SCHEMA)
+        con.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in con.execute("PRAGMA table_info(matches)")}
+        if "stats_json" not in columns:
+            con.execute("ALTER TABLE matches ADD COLUMN stats_json TEXT")
     con.close()
 
 
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
+        g.db = sqlite3.connect(DB_PATH, timeout=15)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
@@ -121,23 +188,89 @@ def now_str():
     return datetime.now().strftime("%d %b %Y, %H:%M")
 
 
-def is_admin():
-    return (not ADMIN_PASSWORD) or session.get("admin") is True
+def csrf_token():
+    if "_csrf" not in session:
+        session["_csrf"] = secrets.token_urlsafe(32)
+    return session["_csrf"]
 
 
-def admin_required(f):
-    @wraps(f)
-    def wrapper(*args, **kwargs):
-        if not is_admin():
-            flash("Please log in as admin to do that.", "error")
-            return redirect(url_for("login"))
-        return f(*args, **kwargs)
-    return wrapper
+@app.before_request
+def load_session():
+    user_id = session.get("user_id")
+    g.user = None
+    if user_id is not None:
+        g.user = get_db().execute(
+            """SELECT id, name, email,
+                      EXISTS(SELECT 1 FROM google_accounts WHERE user_id = users.id) AS google_connected
+               FROM users WHERE id = ?""",
+            (user_id,),
+        ).fetchone()
+    if request.method == "POST":
+        expected = session.get("_csrf")
+        received = request.form.get("_csrf", "")
+        if not expected or not hmac.compare_digest(expected.encode(), received.encode()):
+            abort(400, "This form has expired. Open the page again and retry.")
+
+
+@app.after_request
+def response_headers(response):
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.context_processor
 def inject_globals():
-    return {"is_admin": is_admin, "password_enabled": bool(ADMIN_PASSWORD)}
+    return {"csrf_token": csrf_token, "google_enabled": google_client is not None}
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if g.user is None:
+            return redirect(url_for("login"))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def client_address():
+    if app.config["PYTHONANYWHERE"]:
+        # PythonAnywhere's load balancer sets this to the connecting IP.
+        return request.headers.get("X-Real-IP") or request.remote_addr or ""
+    return request.remote_addr or ""
+
+
+def record_attempt(action, actor, limit):
+    """Count attempts across WSGI workers in a fifteen-minute window."""
+    db = get_db()
+    window = int(time()) // 900
+    with db:
+        db.execute("DELETE FROM attempts WHERE window < ?", (window,))
+        db.execute(
+            """INSERT INTO attempts (action, actor, window, count) VALUES (?, ?, ?, 1)
+               ON CONFLICT(action, actor, window) DO UPDATE SET count = MIN(count + 1, ?)""",
+            (action, actor, window, limit + 1),
+        )
+        count = db.execute(
+            "SELECT count FROM attempts WHERE action = ? AND actor = ? AND window = ?",
+            (action, actor, window),
+        ).fetchone()["count"]
+    return count <= limit
+
+
+def new_invite(db, tid):
+    while True:
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(10))
+        if not db.execute("SELECT 1 FROM league_invites WHERE code = ?", (code,)).fetchone():
+            db.execute(
+                """INSERT INTO league_invites (tournament_id, code) VALUES (?, ?)
+                   ON CONFLICT(tournament_id) DO UPDATE SET code = excluded.code""",
+                (tid, code),
+            )
+            return
 
 
 def parse_goals(value):
@@ -201,11 +334,28 @@ def sanitize_stats(raw_json):
     return json.dumps(clean) if clean else None
 
 
-def get_tournament(db, tid):
-    t = db.execute("SELECT * FROM tournaments WHERE id = ?", (tid,)).fetchone()
+def get_tournament(db, tid, *, owner=False):
+    t = db.execute(
+        """SELECT t.*, lm.role FROM tournaments t
+           JOIN league_memberships lm ON lm.tournament_id = t.id
+           WHERE t.id = ? AND lm.user_id = ?""",
+        (tid, g.user["id"]),
+    ).fetchone()
     if t is None:
         abort(404)
+    if owner and t["role"] != "owner":
+        abort(403)
     return t
+
+
+def league_owner_required(view):
+    @login_required
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        # Serialize league writes before reading league status or fixture state.
+        get_db().execute("BEGIN IMMEDIATE")
+        return view(*args, **kwargs)
+    return wrapped
 
 
 def parse_team_names(raw):
@@ -224,13 +374,19 @@ def get_known_teams(db):
     many tournaments they've been in and how many titles they've won -
     powers the 'pick existing teams' list when creating a tournament."""
     stats = {}
-    for r in db.execute("SELECT name FROM teams"):
+    for r in db.execute(
+        """SELECT tm.name FROM teams tm JOIN league_memberships lm
+           ON lm.tournament_id = tm.tournament_id WHERE lm.user_id = ?""",
+        (g.user["id"],),
+    ):
         key = r["name"].strip().lower()
         if key not in stats:
             stats[key] = {"name": r["name"], "tournaments": 0, "titles": 0}
         stats[key]["tournaments"] += 1
     for r in db.execute(
-        "SELECT winner_name FROM tournaments WHERE winner_name IS NOT NULL"
+        """SELECT t.winner_name FROM tournaments t JOIN league_memberships lm
+           ON lm.tournament_id = t.id WHERE t.winner_name IS NOT NULL AND lm.user_id = ?""",
+        (g.user["id"],),
     ):
         key = r["winner_name"].strip().lower()
         if key in stats:
@@ -349,15 +505,17 @@ def win_chance(r_home, r_away):
     return 1 / (1 + 10 ** ((r_away - r_home) / 400))
 
 
-def compute_elo(db):
-    """Replay every match ever played (all tournaments, teams matched by
+def compute_elo(db, tid=None):
+    """Replay visible matches (teams matched by
     name) and return ({lowercase name: elo}, {lowercase name: nice name})."""
     rows = db.execute(
         """SELECT h.name AS hn, a.name AS an, m.home_goals AS hg, m.away_goals AS ag
            FROM matches m
            JOIN teams h ON h.id = m.home_id
            JOIN teams a ON a.id = m.away_id
-           ORDER BY m.id"""
+           JOIN league_memberships lm ON lm.tournament_id = m.tournament_id
+           WHERE lm.user_id = ? AND (? IS NULL OR m.tournament_id = ?)
+           ORDER BY m.id""", (g.user["id"], tid, tid),
     ).fetchall()
     elo, names = {}, {}
     for r in rows:
@@ -377,17 +535,6 @@ TEAM_EMOJIS = ["⚽", "🦁", "🐯", "🦅", "🐺", "🦈", "🐉", "🔥", "�
                "👑", "🏹", "🛡️", "🥇", "🎯", "🚀", "💎", "🦂", "🐍", "🐻",
                "🦍", "🐘", "🦏", "🦜", "🐊", "🦚", "🧨", "⚡", "🌪️", "🧊"]
 
-TOURNAMENT_VIBES = [
-    "Group of death", "Six-pointer showdown", "Winner takes bragging rights",
-    "Anyone's trophy to lose", "A proper relegation scrap",
-    "Form table says nothing", "Expect fireworks", "Classic grudge match energy",
-    "Table could flip any week", "The underdogs fancy this one",
-    "Statistically anyone's league", "High stakes, bigger egos",
-    "Every point matters from here", "Set the popcorn out for this one",
-    "Table doesn't lie, but it will change",
-]
-
-
 def team_emoji(name):
     """Deterministic fun 'crest' for a team name, same name = same emoji,
     case-insensitive, so it travels with a team across tournaments."""
@@ -396,14 +543,6 @@ def team_emoji(name):
         return "⚽"
     h = int(hashlib.md5(key.encode("utf-8")).hexdigest(), 16)
     return TEAM_EMOJIS[h % len(TEAM_EMOJIS)]
-
-
-def tournament_vibe(tid, team_count):
-    """A deterministic bit of flavour text for a tournament, just for fun."""
-    if not team_count:
-        return ""
-    h = int(hashlib.md5(f"{tid}:{team_count}".encode("utf-8")).hexdigest(), 16)
-    return TOURNAMENT_VIBES[h % len(TOURNAMENT_VIBES)]
 
 
 app.jinja_env.filters["emoji"] = team_emoji
@@ -484,25 +623,237 @@ def build_title_race(table, fixture_rows, match_count):
 # ----------------------------------------------------------------------------
 # Auth
 # ----------------------------------------------------------------------------
+def sign_in(user_id):
+    session.clear()
+    session["user_id"] = user_id
+    session.permanent = True
+    return redirect(url_for("index"))
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if not ADMIN_PASSWORD:
+    if g.user:
         return redirect(url_for("index"))
+    email = ""
     if request.method == "POST":
-        pw = request.form.get("password", "")
-        if hmac.compare_digest(pw.encode(), ADMIN_PASSWORD.encode()):
-            session["admin"] = True
-            flash("Logged in.", "ok")
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        if not record_attempt("login", client_address(), 30):
+            return render_template("auth.html", email=email, error="Too many attempts. Try again in a few minutes."), 429
+        if len(email) <= 254 and len(password) <= 128:
+            user = get_db().execute(
+                "SELECT id, password_hash FROM users WHERE email = ?", (email,)
+            ).fetchone()
+            stored_hash = user["password_hash"] if user else ""
+            valid = check_password_hash(stored_hash or DUMMY_PASSWORD_HASH, password)
+            if stored_hash and valid:
+                return sign_in(user["id"])
+        return render_template("auth.html", email=email, error="Email or password is incorrect."), 400
+    return render_template("auth.html", email=email)
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if g.user:
+        return redirect(url_for("index"))
+    name = email = ""
+    if request.method == "POST":
+        name = " ".join(request.form.get("name", "").split())
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        error = ""
+        if not record_attempt("register", client_address(), 15):
+            return render_template("auth.html", register=True, name=name, email=email,
+                                   error="Too many attempts. Try again in a few minutes."), 429
+        if not 1 <= len(name) <= 50 or len(email) > 254 or not EMAIL_PATTERN.fullmatch(email):
+            error = "Enter a display name and a valid email address."
+        elif not 12 <= len(password) <= 128:
+            error = "Use a password between 12 and 128 characters."
+        else:
+            db = get_db()
+            try:
+                with db:
+                    user = db.execute(
+                        "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+                        (name, email, generate_password_hash(password)),
+                    )
+            except sqlite3.IntegrityError:
+                error = "This account could not be created. Try signing in if you already have an account."
+            else:
+                return sign_in(user.lastrowid)
+        return render_template("auth.html", register=True, name=name, email=email, error=error), 400
+    return render_template("auth.html", register=True, name=name, email=email)
+
+
+@app.route("/auth/google", methods=["GET", "POST"])
+def google_start():
+    if google_client is None:
+        abort(404)
+    if request.method == "POST":
+        if g.user is None:
+            return redirect(url_for("login"))
+        if g.user["google_connected"]:
             return redirect(url_for("index"))
-        flash("Wrong password.", "error")
-    return render_template("login.html")
+        session["google_link_user"] = g.user["id"]
+    elif g.user is not None:
+        return redirect(url_for("index"))
+
+    try:
+        return google_client.authorize_redirect(google_redirect_uri, prompt="select_account")
+    except google_errors:
+        session.pop("google_link_user", None)
+        flash("Google sign-in is temporarily unavailable. Try again shortly.", "error")
+        return redirect(url_for("index" if g.user else "login"))
 
 
-@app.route("/logout")
+@app.get("/auth/google/callback")
+def google_callback():
+    if google_client is None:
+        abort(404)
+    link_user = session.pop("google_link_user", None)
+    current_user = g.user["id"] if g.user else None
+    return_page = "index" if g.user else "login"
+    if link_user != current_user:
+        flash("The Google sign-in session expired. Start again.", "error")
+        return redirect(url_for(return_page))
+
+    try:
+        # Authlib exchanges the code and verifies state, nonce and the signed ID token.
+        identity = google_client.authorize_access_token().get("userinfo") or {}
+    except google_errors:
+        flash("Google sign-in could not be completed. Try again.", "error")
+        return redirect(url_for(return_page))
+
+    subject = identity.get("sub")
+    email = str(identity.get("email") or "").strip().lower()
+    if not (
+        isinstance(subject, str) and 1 <= len(subject) <= 255
+        and identity.get("email_verified") is True
+        and len(email) <= 254 and EMAIL_PATTERN.fullmatch(email)
+    ):
+        flash("Choose a Google account with a verified email address.", "error")
+        return redirect(url_for(return_page))
+
+    name = " ".join(str(identity.get("name") or "").split())[:50] or email.split("@", 1)[0][:50]
+    user_id, error = connect_google_account(subject, email, name, link_user)
+    if error:
+        flash(error, "error")
+        return redirect(url_for(return_page))
+    response = sign_in(user_id)
+    if link_user is not None:
+        flash("Google is connected to your account.", "ok")
+    return response
+
+
+def connect_google_account(subject, email, name, link_user):
+    db = get_db()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        linked = db.execute(
+            "SELECT user_id FROM google_accounts WHERE subject = ?", (subject,)
+        ).fetchone()
+        if linked:
+            if link_user is None or link_user == linked["user_id"]:
+                return linked["user_id"], None
+            return None, "This Google account is already connected to another Matchday account."
+
+        account = db.execute(
+            """SELECT id, password_hash,
+                      EXISTS(SELECT 1 FROM google_accounts WHERE user_id = users.id) AS google_connected
+               FROM users WHERE email = ?""",
+            (email,),
+        ).fetchone()
+        if link_user is not None:
+            if account is None or account["id"] != link_user:
+                return None, "Choose the Google account with the same email address as your Matchday account."
+            if account["google_connected"]:
+                return None, "This Matchday account already has a connected Google account."
+        elif account is not None:
+            if account["google_connected"]:
+                return None, "This email is connected to a different Google account."
+            if account["password_hash"]:
+                return None, "Sign in with your password, then choose Connect Google from the account menu."
+
+        if account is None:
+            user_id = db.execute(
+                "INSERT INTO users (name, email, password_hash) VALUES (?, ?, '')",
+                (name, email),
+            ).lastrowid
+        else:
+            user_id = account["id"]
+            if not account["password_hash"]:
+                db.execute("UPDATE users SET name = ? WHERE id = ?", (name, user_id))
+                for league in db.execute(
+                    """SELECT lm.tournament_id FROM league_memberships lm
+                       LEFT JOIN league_invites li ON li.tournament_id = lm.tournament_id
+                       WHERE lm.user_id = ? AND lm.role = 'owner' AND li.tournament_id IS NULL""",
+                    (user_id,),
+                ).fetchall():
+                    new_invite(db, league["tournament_id"])
+
+        db.execute("INSERT INTO google_accounts (subject, user_id) VALUES (?, ?)", (subject, user_id))
+    return user_id, None
+
+
+@app.post("/logout")
+@login_required
 def logout():
-    session.pop("admin", None)
-    flash("Logged out.", "ok")
+    session.clear()
     return redirect(url_for("index"))
+
+
+@app.cli.command("assign-league")
+@click.argument("league_id", type=int)
+@click.argument("email")
+@click.option("--google-only", is_flag=True, help="Reserve an account that activates through Google sign-in.")
+def assign_league(league_id, email, google_only):
+    """Assign an imported league to its owner."""
+    email = email.strip().lower()
+    if google_only and (not EMAIL_PATTERN.fullmatch(email) or not email.endswith("@gmail.com") or len(email) > 254):
+        raise click.ClickException("A verified Gmail address is required for a Google-only reservation.")
+
+    db = get_db()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        league = db.execute("SELECT name FROM tournaments WHERE id = ?", (league_id,)).fetchone()
+        if not league:
+            raise click.ClickException("League does not exist.")
+
+        membership = db.execute(
+            """SELECT lm.role, u.email, u.password_hash
+               FROM league_memberships lm JOIN users u ON u.id = lm.user_id
+               WHERE lm.tournament_id = ? ORDER BY lm.role = 'owner' DESC LIMIT 1""",
+            (league_id,),
+        ).fetchone()
+        if membership:
+            if (membership["role"] == "owner" and membership["email"] == email
+                    and (not google_only or not membership["password_hash"])):
+                click.echo(f"{league['name']} is already assigned to {email}.")
+                return
+            raise click.ClickException("This league has already been assigned.")
+
+        account = db.execute(
+            "SELECT id, password_hash FROM users WHERE email = ?", (email,)
+        ).fetchone()
+        if not account and not google_only:
+            raise click.ClickException("No registered account has that email.")
+        if account and google_only and account["password_hash"]:
+            raise click.ClickException("That email belongs to a password account. Verify the account before assigning the league.")
+
+        if account is None:
+            user_id = db.execute(
+                "INSERT INTO users (name, email, password_hash) VALUES (?, ?, '')",
+                (email.split("@", 1)[0][:50], email),
+            ).lastrowid
+        else:
+            user_id = account["id"]
+        db.execute(
+            "INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'owner')",
+            (user_id, league_id),
+        )
+        if not google_only or db.execute("SELECT 1 FROM google_accounts WHERE user_id = ?", (user_id,)).fetchone():
+            new_invite(db, league_id)
+    click.echo(f"Assigned {league['name']} to {email}.")
 
 
 # ----------------------------------------------------------------------------
@@ -510,22 +861,64 @@ def logout():
 # ----------------------------------------------------------------------------
 @app.route("/")
 def index():
+    if not g.user:
+        return render_template("landing.html")
     db = get_db()
     tournaments = db.execute(
-        """SELECT t.*,
+        """SELECT t.*, lm.role,
                   (SELECT COUNT(*) FROM teams WHERE tournament_id = t.id) AS team_count,
-                  (SELECT COUNT(*) FROM matches WHERE tournament_id = t.id) AS match_count
-           FROM tournaments t ORDER BY t.id DESC"""
+                  (SELECT COUNT(*) FROM matches WHERE tournament_id = t.id) AS match_count,
+                  (SELECT COUNT(*) FROM league_memberships WHERE tournament_id = t.id) AS member_count
+           FROM tournaments t JOIN league_memberships lm ON lm.tournament_id = t.id
+           WHERE lm.user_id = ? ORDER BY t.id DESC""",
+        (g.user["id"],),
     ).fetchall()
-    known_teams = get_known_teams(get_db())
-    return render_template(
-        "index.html", tournaments=tournaments, known_teams=known_teams
-    )
+    return render_template("index.html", tournaments=tournaments)
 
 
-@app.route("/tournament/new", methods=["POST"])
-@admin_required
+@app.route("/join", methods=["GET", "POST"])
+@login_required
+def join_league():
+    if request.method == "GET":
+        return render_template("join.html")
+    code = re.sub(r"[\s-]", "", request.form.get("code", "")).upper()
+    if not record_attempt("join", str(g.user["id"]), 25):
+        return render_template("join.html", error="Too many attempts. Try again in a few minutes."), 429
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    invite = db.execute("SELECT tournament_id FROM league_invites WHERE code = ?", (code,)).fetchone()
+    if not invite:
+        return render_template("join.html", error="That code is invalid. Check it with the league owner."), 400
+    tid = invite["tournament_id"]
+    added = db.execute(
+        """INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'member')
+           ON CONFLICT(user_id, tournament_id) DO NOTHING""",
+        (g.user["id"], tid),
+    ).rowcount
+    db.commit()
+    if added:
+        flash("You joined the league.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.post("/tournament/<int:tid>/invite")
+@league_owner_required
+def rotate_invite(tid):
+    db = get_db()
+    get_tournament(db, tid, owner=True)
+    new_invite(db, tid)
+    db.commit()
+    flash("A new join code is ready.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.route("/tournament/new", methods=["GET", "POST"])
+@login_required
 def create_tournament():
+    db = get_db()
+    known_teams = get_known_teams(db)
+    if request.method == "GET":
+        return render_template("create.html", known_teams=known_teams)
     name = " ".join(request.form.get("name", "").split())
     # teams can come from two places: picked from previous tournaments
     # (checkboxes) and/or freshly typed into the textarea - merge them,
@@ -540,13 +933,14 @@ def create_tournament():
         if n and key not in seen:
             seen.add(key)
             team_names.append(n)
-    if not name:
-        flash("Tournament name is required.", "error")
-        return redirect(url_for("index"))
-    if len(team_names) < 2:
-        flash("Add at least 2 different teams (pick existing ones and/or type new ones).", "error")
-        return redirect(url_for("index"))
-    db = get_db()
+    error = None
+    if not 1 <= len(name) <= 80:
+        error = "Enter a league name up to 80 characters."
+    elif not 2 <= len(team_names) <= 64 or any(len(n) > 60 for n in team_names):
+        error = "Enter 2 to 64 different teams, with names up to 60 characters."
+    if error:
+        return render_template("create.html", known_teams=known_teams, error=error), 400
+    db.execute("BEGIN IMMEDIATE")
     cur = db.execute(
         "INSERT INTO tournaments (name, status, created_at) VALUES (?, 'ongoing', ?)",
         (name, now_str()),
@@ -556,14 +950,21 @@ def create_tournament():
         "INSERT INTO teams (tournament_id, name) VALUES (?, ?)",
         [(tid, n) for n in team_names],
     )
+    db.execute(
+        "INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'owner')",
+        (g.user["id"], tid),
+    )
+    new_invite(db, tid)
     db.commit()
-    flash("Tournament created.", "ok")
+    flash("League created.", "ok")
     return redirect(url_for("tournament", tid=tid))
 
 
 @app.route("/tournament/<int:tid>")
+@login_required
 def tournament(tid):
     db = get_db()
+    db.execute("BEGIN")
     t = get_tournament(db, tid)
     table, match_count = compute_table(db, tid)
     # position arrows: compare with the table before the latest result
@@ -585,7 +986,8 @@ def tournament(tid):
     best_defence = min(played, key=lambda r: (r["ga"], r["name"].lower())) if played else None
     fixture_rows = db.execute(
         """SELECT f.*, h.name AS home_name, a.name AS away_name,
-                  m.home_goals AS hg, m.away_goals AS ag
+                  CASE WHEN m.home_id = f.home_id THEN m.home_goals ELSE m.away_goals END AS hg,
+                  CASE WHEN m.home_id = f.home_id THEN m.away_goals ELSE m.home_goals END AS ag
            FROM fixtures f
            JOIN teams h ON h.id = f.home_id
            JOIN teams a ON a.id = f.away_id
@@ -593,7 +995,7 @@ def tournament(tid):
            WHERE f.tournament_id = ? ORDER BY f.round_no, f.id""",
         (tid,),
     ).fetchall()
-    elo, _names = compute_elo(db)
+    elo, _names = compute_elo(db, tid)
     key_of = {r["id"]: r["name"].lower() for r in table}
     rounds = {}
     for f in fixture_rows:
@@ -618,21 +1020,26 @@ def tournament(tid):
         return dict(m, tag=match_tag(m["home_goals"], m["away_goals"]), stats=stats)
 
     matches = [_with_extras(m) for m in matches]
-    vibe = tournament_vibe(tid, len(table))
+    invite = None
+    if t["role"] == "owner":
+        invite = db.execute("SELECT code FROM league_invites WHERE tournament_id = ?", (tid,)).fetchone()
+    member_count = db.execute(
+        "SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)
+    ).fetchone()[0]
     return render_template(
         "tournament.html", t=t, table=table, teams=teams_sorted, matches=matches,
         match_count=match_count, scorers=scorers, best_defence=best_defence,
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
         fixtures_played=fixtures_played, title_race=title_race, awards=awards,
-        vibe=vibe, stat_fields=MATCH_STAT_FIELDS,
+        role=t["role"], invite=invite, member_count=member_count, stat_fields=MATCH_STAT_FIELDS,
     )
 
 
 @app.route("/tournament/<int:tid>/match", methods=["POST"])
-@admin_required
+@league_owner_required
 def add_match(tid):
     db = get_db()
-    t = get_tournament(db, tid)
+    t = get_tournament(db, tid, owner=True)
     if t["status"] != "ongoing":
         flash("This tournament is finished. Reopen it to add results.", "error")
         return redirect(url_for("tournament", tid=tid))
@@ -678,10 +1085,10 @@ def add_match(tid):
 
 
 @app.route("/tournament/<int:tid>/fixtures/generate", methods=["POST"])
-@admin_required
+@league_owner_required
 def generate_fixtures(tid):
     db = get_db()
-    t = get_tournament(db, tid)
+    t = get_tournament(db, tid, owner=True)
     if t["status"] != "ongoing":
         flash("Reopen the tournament before generating fixtures.", "error")
         return redirect(url_for("tournament", tid=tid))
@@ -715,14 +1122,14 @@ def generate_fixtures(tid):
 
 
 @app.route("/fixture/<int:fid>/result", methods=["POST"])
-@admin_required
+@league_owner_required
 def fixture_result(fid):
     db = get_db()
     f = db.execute("SELECT * FROM fixtures WHERE id = ?", (fid,)).fetchone()
     if f is None:
         abort(404)
     tid = f["tournament_id"]
-    t = get_tournament(db, tid)
+    t = get_tournament(db, tid, owner=True)
     if t["status"] != "ongoing":
         flash("This tournament is finished. Reopen it to add results.", "error")
     elif f["match_id"] is not None:
@@ -746,10 +1153,10 @@ def fixture_result(fid):
 
 
 @app.route("/tournament/<int:tid>/fixtures/clear", methods=["POST"])
-@admin_required
+@league_owner_required
 def clear_fixtures(tid):
     db = get_db()
-    get_tournament(db, tid)
+    get_tournament(db, tid, owner=True)
     db.execute("DELETE FROM fixtures WHERE tournament_id = ?", (tid,))
     db.commit()
     flash("Fixtures cleared. Played results are kept.", "ok")
@@ -757,13 +1164,13 @@ def clear_fixtures(tid):
 
 
 @app.route("/match/<int:mid>/delete", methods=["POST"])
-@admin_required
+@league_owner_required
 def delete_match(mid):
     db = get_db()
     m = db.execute("SELECT * FROM matches WHERE id = ?", (mid,)).fetchone()
     if m is None:
         abort(404)
-    t = get_tournament(db, m["tournament_id"])
+    t = get_tournament(db, m["tournament_id"], owner=True)
     if t["status"] != "ongoing":
         flash("Reopen the tournament before deleting results.", "error")
     else:
@@ -774,7 +1181,7 @@ def delete_match(mid):
 
 
 @app.route("/match/<int:mid>/edit", methods=["POST"])
-@admin_required
+@league_owner_required
 def edit_match(mid):
     """Correct an already-saved result - the safety net for when the
     screenshot scanner (or a fat thumb) got the score wrong."""
@@ -782,7 +1189,7 @@ def edit_match(mid):
     m = db.execute("SELECT * FROM matches WHERE id = ?", (mid,)).fetchone()
     if m is None:
         abort(404)
-    t = get_tournament(db, m["tournament_id"])
+    t = get_tournament(db, m["tournament_id"], owner=True)
     if t["status"] != "ongoing":
         flash("Reopen the tournament before editing results.", "error")
         return redirect(url_for("tournament", tid=t["id"]))
@@ -804,10 +1211,10 @@ def edit_match(mid):
 
 
 @app.route("/tournament/<int:tid>/finish", methods=["POST"])
-@admin_required
+@league_owner_required
 def finish_tournament(tid):
     db = get_db()
-    t = get_tournament(db, tid)
+    t = get_tournament(db, tid, owner=True)
     table, match_count = compute_table(db, tid)
     if t["status"] != "ongoing":
         return redirect(url_for("tournament", tid=tid))
@@ -829,10 +1236,10 @@ def finish_tournament(tid):
 
 
 @app.route("/tournament/<int:tid>/reopen", methods=["POST"])
-@admin_required
+@league_owner_required
 def reopen_tournament(tid):
     db = get_db()
-    get_tournament(db, tid)
+    get_tournament(db, tid, owner=True)
     db.execute(
         """UPDATE tournaments
            SET status = 'ongoing', finished_at = NULL, winner_name = NULL,
@@ -846,10 +1253,10 @@ def reopen_tournament(tid):
 
 
 @app.route("/tournament/<int:tid>/delete", methods=["POST"])
-@admin_required
+@league_owner_required
 def delete_tournament(tid):
     db = get_db()
-    get_tournament(db, tid)
+    get_tournament(db, tid, owner=True)
     db.execute("DELETE FROM tournaments WHERE id = ?", (tid,))
     db.commit()
     flash("Tournament deleted.", "ok")
@@ -857,10 +1264,14 @@ def delete_tournament(tid):
 
 
 @app.route("/hall-of-fame")
+@login_required
 def hall_of_fame():
     db = get_db()
+    db.execute("BEGIN")
     champions = db.execute(
-        "SELECT * FROM tournaments WHERE status = 'completed' ORDER BY id DESC"
+        """SELECT t.* FROM tournaments t JOIN league_memberships lm ON lm.tournament_id = t.id
+           WHERE t.status = 'completed' AND lm.user_id = ? ORDER BY t.id DESC""",
+        (g.user["id"],),
     ).fetchall()
 
     stats = {}
@@ -880,7 +1291,8 @@ def hall_of_fame():
            JOIN teams h ON h.id = m.home_id
            JOIN teams a ON a.id = m.away_id
            JOIN tournaments t ON t.id = m.tournament_id
-           ORDER BY m.id"""
+           JOIN league_memberships lm ON lm.tournament_id = t.id
+           WHERE lm.user_id = ? ORDER BY m.id""", (g.user["id"],),
     ).fetchall()
     biggest_win = highest = None
     for r in rows:
@@ -947,10 +1359,16 @@ def hall_of_fame():
 
 
 @app.route("/head-to-head")
+@login_required
 def head_to_head():
     db = get_db()
+    db.execute("BEGIN")
     names = {}
-    for r in db.execute("SELECT DISTINCT name FROM teams"):
+    for r in db.execute(
+        """SELECT DISTINCT tm.name FROM teams tm JOIN league_memberships lm
+           ON lm.tournament_id = tm.tournament_id WHERE lm.user_id = ?""",
+        (g.user["id"],),
+    ):
         names.setdefault(r["name"].lower(), r["name"])
     options = sorted(names.items(), key=lambda kv: kv[1].lower())
     ka = request.args.get("a", "").lower()
@@ -966,7 +1384,8 @@ def head_to_head():
                JOIN teams h ON h.id = m.home_id
                JOIN teams a ON a.id = m.away_id
                JOIN tournaments t ON t.id = m.tournament_id
-               ORDER BY m.id DESC"""
+               JOIN league_memberships lm ON lm.tournament_id = t.id
+               WHERE lm.user_id = ? ORDER BY m.id DESC""", (g.user["id"],),
         ).fetchall()
         for r in rows:
             if {r["hn"].lower(), r["an"].lower()} != {ka, kb}:
@@ -993,1004 +1412,22 @@ def head_to_head():
     return render_template("h2h.html", options=options, a=ka, b=kb, res=res)
 
 
-# ----------------------------------------------------------------------------
-# Templates (kept inside this file so the project is a single file)
-# ----------------------------------------------------------------------------
-TEMPLATES = {
-    "base.html": """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{% block title %}eFootball League Manager{% endblock %}</title>
-<style>
-:root{--bg:#0e1420;--card:#172033;--line:#26324a;--text:#e8edf7;--muted:#8d9bb5;
---accent:#2ecc71;--gold:#f5c542;--red:#e5534b;--blue:#4c8dff;}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45}
-a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
-.wrap{max-width:1000px;margin:0 auto;padding:0 16px}
-header{background:#0a0f19;border-bottom:1px solid var(--line)}
-.nav{display:flex;align-items:center;justify-content:space-between;height:56px}
-.brand{font-weight:700;font-size:1.1rem;color:var(--text)}
-nav a{margin-left:18px;color:var(--muted)}nav a:hover{color:var(--text);text-decoration:none}
-main{padding:24px 0 60px}
-h1{margin:0 0 4px;font-size:1.7rem}h2{margin:28px 0 12px;font-size:1.15rem}
-.sub{color:var(--muted);margin:0 0 18px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
-.grid{display:grid;gap:14px}
-.grid.cols4{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
-.grid.cols2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
-.stat .label{color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.05em}
-.stat .value{font-size:1.25rem;font-weight:700;margin-top:4px}
-.stat .small{color:var(--muted);font-size:.85rem}
-.flash{padding:10px 14px;border-radius:8px;margin-bottom:14px;border:1px solid}
-.flash.ok{background:#12301f;border-color:#1d5a37;color:#9be6b8}
-.flash.error{background:#34171a;border-color:#6b2a2f;color:#ffb3b3}
-table{width:100%;border-collapse:collapse}
-th,td{padding:9px 8px;text-align:center;border-bottom:1px solid var(--line);white-space:nowrap}
-th{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.04em;font-weight:600}
-td.team,th.team{text-align:left}
-tbody tr:hover{background:#1b2640}
-.scroll{overflow-x:auto}
-.pos{font-weight:700;width:36px}
-tr.first td{background:rgba(245,197,66,.08)}
-tr.first .pos{color:var(--gold)}
-.pts{font-weight:800}
-.pos-gd{color:var(--accent)}.neg-gd{color:var(--red)}
-.form span{display:inline-block;width:20px;height:20px;line-height:20px;border-radius:50%;font-size:.7rem;font-weight:700;margin:0 1px;color:#0b1220}
-.form .W{background:var(--accent)}.form .D{background:#9aa6bd}.form .L{background:var(--red)}
-label{display:block;font-size:.85rem;color:var(--muted);margin-bottom:4px}
-input,select,textarea{width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:#0e1626;color:var(--text);font:inherit}
-textarea{min-height:130px;resize:vertical}
-.row{display:grid;grid-template-columns:1fr 90px 90px 1fr;gap:10px;align-items:end}
-@media(max-width:640px){.row{grid-template-columns:1fr 1fr}}
-button,.btn{display:inline-block;padding:9px 16px;border-radius:8px;border:0;background:var(--accent);color:#04210f;font-weight:700;cursor:pointer;font:inherit;font-weight:700}
-button.secondary{background:#2a3858;color:var(--text)}
-button.danger{background:#5b2227;color:#ffd3d3}
-button.small{padding:4px 10px;font-size:.8rem}
-.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.75rem;font-weight:700}
-.badge.ongoing{background:#17335c;color:#9cc2ff}.badge.completed{background:#3b3114;color:var(--gold)}
-.match{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
-.match:last-child{border-bottom:0}
-.score{font-weight:800;padding:2px 10px;background:#0e1626;border-radius:6px;margin:0 8px}
-.muted{color:var(--muted)}.right{text-align:right}
-.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
-.bar{height:6px;background:#0e1626;border-radius:4px;overflow:hidden;margin-top:6px}
-.bar>div{height:100%;background:var(--accent)}
-.trophy{color:var(--gold)}
-.fx-round{margin:0 0 6px;font-size:.8rem;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
-.fx{display:grid;grid-template-columns:1fr auto 1fr auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
-.fx:last-child{border-bottom:0}
-.fx .h{text-align:right}
-.fx input[type=number]{width:54px;padding:5px 6px;text-align:center}
-.fx form{display:flex;gap:6px;align-items:center;margin:0}
-.fx .vs{color:var(--muted);font-size:.8rem}
-.fx.done .score{margin:0}
-@media(max-width:640px){.fx{grid-template-columns:1fr auto 1fr}.fx>:last-child{grid-column:1/-1;justify-self:end}}
-.up{color:var(--accent);font-size:.62rem;margin-left:3px}
-.down{color:var(--red);font-size:.62rem;margin-left:3px}
-.flame{display:inline-block;animation:flick .9s ease-in-out infinite alternate}
-@keyframes flick{to{transform:scale(1.25) rotate(8deg)}}
-.champ{cursor:pointer;background:linear-gradient(110deg,#172033 30%,#2a2410 45%,#3a3015 50%,#2a2410 55%,#172033 70%);background-size:250% 100%;animation:shine 4s linear infinite}
-@keyframes shine{to{background-position:-150% 0}}
-.race{border-color:#5a4a18;background:#241f10}
-.odds{color:var(--muted);font-size:.72rem;margin:0 6px}
-.tag{display:inline-block;font-size:.7rem;padding:1px 8px;border-radius:999px;background:#2a3858;color:var(--text);margin-left:6px;white-space:nowrap}
-.award .value{font-size:1.02rem}
-.row2{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:end}
-.vsbig{font-weight:800;color:var(--gold);padding-bottom:8px}
-.h2h-bar{display:flex;height:36px;border-radius:8px;overflow:hidden;font-weight:800;color:#04210f;margin:12px 0}
-.h2h-bar div{display:flex;align-items:center;justify-content:center;min-width:0}
-.h2h-bar .a{background:var(--accent)}.h2h-bar .d{background:#9aa6bd}.h2h-bar .b{background:var(--blue)}
-@media(max-width:640px){.row2{grid-template-columns:1fr}.vsbig{text-align:center;padding:0}}
-@media(prefers-reduced-motion:reduce){.champ,.flame{animation:none}}
-.scan-widget{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}
-.scan-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:8px;background:#2a3858;color:var(--text);cursor:pointer;font-size:.85rem;border:1px dashed var(--blue)}
-.scan-btn input{display:none}
-.scan-status{font-size:.8rem;color:var(--muted)}
-.scan-preview{background:#0e1626;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:6px;font-size:.8rem}
-.scan-preview .warn{color:var(--gold)}
-.statrow{display:grid;grid-template-columns:44px 1fr 44px;gap:8px;align-items:center;margin:3px 0}
-.statrow .bar2{height:6px;background:#1b2640;border-radius:4px;overflow:hidden;display:flex}
-.statrow .bar2 .l{background:var(--accent)}.statrow .bar2 .r{background:var(--blue)}
-.fx-scan{background:none;border:0;cursor:pointer;color:var(--muted);font-size:.9rem;padding:0 4px}
-.fx-scan input{display:none}
-.fx-scan-status{font-size:.65rem;color:var(--muted);display:block;max-width:90px;white-space:normal;line-height:1.2}
-.stats-toggle{font-size:.72rem;color:var(--blue);cursor:pointer;background:none;border:0;padding:0;margin-left:8px}
-.edit-row{display:flex;gap:6px;align-items:center}
-.edit-row input[type=number]{width:52px;padding:4px 6px;text-align:center}
-</style>
-</head>
-<body>
-<header><div class="wrap nav">
-  <a class="brand" href="{{ url_for('index') }}">&#9917; eFootball League</a>
-  <nav>
-    <a href="{{ url_for('index') }}">Tournaments</a>
-    <a href="{{ url_for('hall_of_fame') }}">Hall of Fame</a>
-    <a href="{{ url_for('head_to_head') }}">Head to head</a>
-    {% if password_enabled %}
-      {% if is_admin() %}<a href="{{ url_for('logout') }}">Logout</a>
-      {% else %}<a href="{{ url_for('login') }}">Admin login</a>{% endif %}
-    {% endif %}
-  </nav>
-</div></header>
-<main class="wrap">
-  {% with messages = get_flashed_messages(with_categories=true) %}
-    {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
-  {% endwith %}
-  {% block content %}{% endblock %}
-</main>
-<script>
-(function(){
-  var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
-  window.launchConfetti = function(){
-    if (reduce) return;
-    var c = document.createElement('canvas');
-    c.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:9999';
-    document.body.appendChild(c);
-    c.width = innerWidth; c.height = innerHeight;
-    var ctx = c.getContext('2d');
-    var colors = ['#f5c542','#2ecc71','#4c8dff','#e5534b','#ffffff'];
-    var ps = [];
-    for (var i = 0; i < 170; i++) ps.push({
-      x: Math.random() * c.width, y: -20 - Math.random() * c.height * 0.5,
-      w: 6 + Math.random() * 6, h: 8 + Math.random() * 8,
-      vx: -2 + Math.random() * 4, vy: 2 + Math.random() * 4,
-      r: Math.random() * 6, vr: -0.2 + Math.random() * 0.4, c: colors[i % colors.length]});
-    var t0 = performance.now();
-    (function frame(t){
-      ctx.clearRect(0, 0, c.width, c.height);
-      ps.forEach(function(p){
-        p.x += p.vx; p.y += p.vy; p.vy += 0.04; p.r += p.vr;
-        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.r);
-        ctx.fillStyle = p.c; ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h); ctx.restore();
-      });
-      if (t - t0 < 4500) requestAnimationFrame(frame); else c.remove();
-    })(t0);
-  };
-  var flag = document.querySelector('[data-party]');
-  if (flag) {
-    var key = 'party-' + flag.getAttribute('data-party');
-    var force = location.search.indexOf('party=1') !== -1;
-    var seen = false;
-    try { seen = sessionStorage.getItem(key); } catch (e) {}
-    if (force || !seen) {
-      try { sessionStorage.setItem(key, '1'); } catch (e) {}
-      setTimeout(launchConfetti, 300);
-    }
-  }
-})();
-</script>
-<script>
-/* --------------------------------------------------------------------
-   eFootball screenshot scanner.
-   Runs OCR entirely in the browser (Tesseract.js, loaded on first use
-   from a CDN - nothing to install server-side, no new Python deps).
-   It only ever PRE-FILLS the normal, always-editable number inputs, so
-   a misread is just a wrong number the admin can fix before saving (or
-   afterwards, via the "Edit" control on a saved result).
--------------------------------------------------------------------- */
-window.EFOOTBALL_SCAN = (function () {
-  // Pinned to an exact version (not a floating "@5") so the CDN can't
-  // silently serve a newer build with a different dist layout later.
-  var CDN_URLS = [
-    'https://cdn.jsdelivr.net/npm/tesseract.js@5.0.4/dist/tesseract.min.js',
-    'https://unpkg.com/tesseract.js@5.0.4/dist/tesseract.min.js'
-  ];
-  var tesseractPromise = null;
-
-  function loadScript(src) {
-    return new Promise(function (resolve, reject) {
-      var s = document.createElement('script');
-      s.src = src;
-      s.onload = function () { resolve(); };
-      s.onerror = function () { reject(new Error('script load failed: ' + src)); };
-      document.head.appendChild(s);
-    });
-  }
-
-  function ensureTesseract() {
-    if (window.Tesseract) return Promise.resolve();
-    if (tesseractPromise) return tesseractPromise;
-    tesseractPromise = loadScript(CDN_URLS[0]).catch(function () {
-      return loadScript(CDN_URLS[1]); // second CDN as a fallback
-    }).catch(function () {
-      tesseractPromise = null; // let a later attempt retry rather than stay stuck
-      throw new Error('Could not load the OCR engine (are you offline, or is the CDN blocked?)');
-    });
-    return tesseractPromise;
-  }
-
-  // The eFootball result screen renders its score/stat numbers inside
-  // solid colour boxes. Tesseract's DEFAULT layout analysis (psm 3)
-  // treats those boxes as graphics and throws every number away - only
-  // the text labels survive, which is exactly the "stuck at 0-0" bug.
-  // Forcing "single uniform block of text" (psm 6) and upscaling the
-  // image first fixes this; verified against a real eFootball screenshot.
-  function upscale(file, factor) {
-    return Promise.resolve().then(function () {
-      if (!window.createImageBitmap) return file; // older browser: skip, use original
-      return createImageBitmap(file).then(function (bitmap) {
-        var canvas = document.createElement('canvas');
-        canvas.width = Math.round(bitmap.width * factor);
-        canvas.height = Math.round(bitmap.height * factor);
-        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        return canvas;
-      }).catch(function () { return file; });
-    });
-  }
-
-  function runOCR(file) {
-    var worker, image;
-    return ensureTesseract()
-      .then(function () { return upscale(file, 2); })
-      .then(function (img) { image = img; return Tesseract.createWorker('eng'); })
-      .then(function (w) {
-        worker = w;
-        return worker.setParameters({ tessedit_pageseg_mode: '6' });
-      })
-      .then(function () { return worker.recognize(image); })
-      .then(function (result) {
-        return worker.terminate().then(function () { return result; });
-      })
-      .catch(function (err) {
-        if (worker) { try { worker.terminate(); } catch (e) {} }
-        throw err;
-      });
-  }
-
-  // [stats key, regex that matches the OCR label, display suffix]
-  var STAT_LABELS = [
-    ['possession', /possession/i],
-    ['shots_on_target', /shots\s*on\s*target/i],
-    ['shots', /^shots$/i],
-    ['fouls', /fouls/i],
-    ['offsides', /offside/i],
-    ['corner_kicks', /corner/i],
-    ['free_kicks', /free\s*kick/i],
-    ['successful_passes', /successful\s*pass/i],
-    ['passes', /^passes$/i],
-    ['crosses', /crosses/i],
-    ['interceptions', /intercept/i],
-    ['tackles', /tackles/i],
-    ['saves', /saves/i]
-  ];
-
-  function parseText(text) {
-    var lines = text.split('\\n').map(function (l) { return l.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
-    var stats = {};
-    var statLineIdx = -1;
-    lines.forEach(function (line, i) {
-      // Not anchored to the start/end of the line on purpose: psm 6 often
-      // leaves stray OCR noise glyphs (from background art bleeding into
-      // the scan) before/after the real "NUM Label NUM" content, e.g.
-      // "Pe 1 Offsides 0 Deve" - the useful part just needs to be FOUND
-      // in the line, not be the whole line.
-      var m = line.match(/(\d{1,3})\s*%?\s+([A-Za-z][A-Za-z ]{2,}?)\s+(\d{1,3})\s*%?/);
-      if (!m) return;
-      var label = m[2].trim().toLowerCase();
-      for (var k = 0; k < STAT_LABELS.length; k++) {
-        if (STAT_LABELS[k][1].test(label) && !stats[STAT_LABELS[k][0]]) {
-          stats[STAT_LABELS[k][0]] = [parseInt(m[1], 10), parseInt(m[3], 10)];
-          if (statLineIdx === -1) statLineIdx = i;
-          break;
-        }
-      }
-    });
-    // The scoreline sits above the stats block and has a team name
-    // (some letters) plus two short numbers on the same OCR line.
-    var headerEnd = statLineIdx === -1 ? lines.length : statLineIdx;
-    var score = null;
-    for (var i = 0; i < headerEnd; i++) {
-      if (!/[A-Za-z]{3,}/.test(lines[i])) continue;
-      // No \b here on purpose: the center "VS" icon on the scoreboard
-      // often gets misread as a stray letter glued to a digit (e.g. the
-      // "1" in "6 a1" has no word boundary before it), which would make
-      // a boundary-anchored match miss it entirely.
-      var nums = lines[i].match(/\d{1,2}/g);
-      if (nums && nums.length >= 2) {
-        score = [parseInt(nums[0], 10), parseInt(nums[nums.length - 1], 10)];
-        break;
-      }
-    }
-    return { score: score, stats: stats };
-  }
-
-  function escapeHtml(s) {
-    var d = document.createElement('div');
-    d.textContent = s;
-    return d.innerHTML;
-  }
-
-  function renderPreview(container, stats, rawText, ok, thumbDataUrl) {
-    if (!container) return;
-    var hasAny = Object.keys(stats).length > 0;
-    var html = '<div class="scan-preview">';
-    if (thumbDataUrl) {
-      html += '<img src="' + thumbDataUrl + '" alt="Uploaded screenshot preview" ' +
-        'style="max-width:160px;max-height:90px;border-radius:6px;display:block;margin-bottom:8px">';
-    }
-    if (hasAny) {
-      html += '<strong style="font-size:.8rem">Also picked up from the screenshot:</strong><br>' +
-        Object.keys(stats).map(function (k) {
-          return '<span class="muted" style="font-size:.75rem">' + k.replace(/_/g, ' ') + ': ' +
-            stats[k][0] + ' - ' + stats[k][1] + '</span>';
-        }).join(' &middot; ') +
-        '<div class="warn" style="margin-top:6px;font-size:.75rem">Double-check the score fields above - OCR can misread digits.</div>';
-    } else if (!ok) {
-      html += '<span class="muted" style="font-size:.78rem">No score or stats recognized from that image.</span>';
-    }
-    if (rawText) {
-      html += '<details style="margin-top:8px"><summary style="font-size:.72rem;cursor:pointer;color:var(--muted)">' +
-        'Show recognized text (for troubleshooting)</summary>' +
-        '<pre style="white-space:pre-wrap;font-size:.7rem;margin:6px 0 0;color:var(--muted)">' +
-        escapeHtml(rawText) + '</pre></details>';
-    }
-    html += '</div>';
-    container.innerHTML = html;
-  }
-
-  function setStatus(widget, text) {
-    if (!widget) return;
-    var status = widget.querySelector('.scan-status');
-    if (!status) {
-      status = document.createElement('span');
-      status.className = 'scan-status';
-      widget.appendChild(status);
-    }
-    status.textContent = text;
-  }
-
-  function fmtSize(bytes) {
-    return bytes > 1024 * 1024
-      ? (bytes / (1024 * 1024)).toFixed(1) + ' MB'
-      : Math.round(bytes / 1024) + ' KB';
-  }
-
-  function setCompactStatus(label, text) {
-    if (!label) return;
-    var span = label.parentNode && label.parentNode.querySelector('.fx-scan-status');
-    if (!span) {
-      span = document.createElement('span');
-      span.className = 'fx-scan-status muted';
-      label.insertAdjacentElement('afterend', span);
-    }
-    span.textContent = text;
-  }
-
-  function handle(inputEl) {
-    var file = inputEl.files && inputEl.files[0];
-    var form = inputEl.closest('form');
-    var widget = inputEl.closest('.scan-widget');
-    var compact = inputEl.closest('.fx-scan'); // tight inline fixture row
-    var label = compact || (widget ? widget.querySelector('.scan-btn') : null);
-    var originalLabelHTML = label ? label.innerHTML : null;
-
-    // --- Step 1: confirm a file was actually picked, before anything else.
-    // This is deliberately separate from the OCR outcome below, so it's
-    // obvious whether the problem is "no file reached the browser" (e.g.
-    // the file picker was cancelled, or this onchange never fired) versus
-    // "the file arrived but OCR failed on it".
-    if (!file) {
-      if (widget) setStatus(widget, '⚠️ No image was selected.');
-      else setCompactStatus(label, 'No image selected');
-      return;
-    }
-    if (!form) {
-      if (widget) setStatus(widget, '⚠️ Internal error: could not find the form for this upload.');
-      return;
-    }
-    if (file.type && file.type.indexOf('image/') !== 0) {
-      if (widget) setStatus(widget, '⚠️ "' + file.name + '" is not an image file (' + (file.type || 'unknown type') + ').');
-      else setCompactStatus(label, 'Not an image file');
-      return;
-    }
-
-    var uploadedMsg = '📎 Image uploaded: ' + file.name + ' (' + fmtSize(file.size) + ')';
-    var area = null;
-    var thumbDataUrl = null;
-    if (widget) {
-      setStatus(widget, uploadedMsg);
-      area = form.querySelector('.scan-result-area');
-      if (!area) {
-        area = document.createElement('div');
-        area.className = 'scan-result-area';
-        widget.insertAdjacentElement('afterend', area);
-      }
-      // Immediate thumbnail, so you can visually confirm it's the right
-      // screenshot even before OCR has run on it. Re-shown after OCR
-      // finishes too (renderPreview re-includes it) so it doesn't vanish.
-      area.innerHTML = '<div class="scan-preview"><span class="muted" style="font-size:.78rem">Loading preview…</span></div>';
-    } else {
-      setCompactStatus(label, uploadedMsg);
-    }
-
-    var thumbReady = new Promise(function (resolve) {
-      var reader = new FileReader();
-      reader.onload = function () {
-        thumbDataUrl = reader.result;
-        if (area) {
-          area.innerHTML = '<div class="scan-preview"><img src="' + thumbDataUrl +
-            '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block"></div>';
-        }
-        resolve();
-      };
-      reader.onerror = function () { resolve(); }; // non-fatal: just skip the thumbnail
-      reader.readAsDataURL(file);
-    });
-
-    // --- Step 2: hand off to OCR (once the thumbnail's started loading).
-    if (widget) setStatus(widget, uploadedMsg + ' — loading OCR engine…');
-    else if (label) label.innerHTML = '&#8987;';
-
-    thumbReady.then(function () { return runOCR(file); })
-      .then(function (result) {
-        var rawText = (result && result.data && result.data.text) || '';
-        var parsed = parseText(rawText);
-        var hg = form.querySelector('[name=home_goals]');
-        var ag = form.querySelector('[name=away_goals]');
-        var ok = false;
-        if (parsed.score && hg && ag) {
-          hg.value = parsed.score[0];
-          ag.value = parsed.score[1];
-          ok = true;
-        }
-        var hidden = form.querySelector('input[name=stats_json]');
-        if (!hidden) {
-          hidden = document.createElement('input');
-          hidden.type = 'hidden';
-          hidden.name = 'stats_json';
-          form.appendChild(hidden);
-        }
-        if (Object.keys(parsed.stats).length) hidden.value = JSON.stringify(parsed.stats);
-
-        if (widget) {
-          setStatus(widget, uploadedMsg + ' — ' + (ok ? '✅ score auto-filled, please double-check it!' : '⚠️ could not read a score - enter it manually.'));
-          renderPreview(area, parsed.stats, rawText, ok, thumbDataUrl);
-        } else if (label) {
-          label.innerHTML = ok ? '&#9989;' : '&#9888;&#65039;';
-          setCompactStatus(label, ok ? 'Score read OK' : 'Could not read score');
-          setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
-        }
-      })
-      .catch(function (err) {
-        var msg = err && err.message ? err.message : 'unknown error';
-        if (widget) {
-          setStatus(widget, uploadedMsg + ' — ⚠️ scan failed (' + msg + '). Enter the score manually.');
-          if (area) {
-            area.innerHTML = '<div class="scan-preview">' +
-              (thumbDataUrl ? '<img src="' + thumbDataUrl + '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block;margin-bottom:8px">' : '') +
-              '<span class="warn" style="font-size:.78rem">OCR step failed: ' + escapeHtml(msg) + '</span></div>';
-          }
-        } else if (label) {
-          label.innerHTML = '&#9888;&#65039;';
-          setCompactStatus(label, 'Scan failed: ' + msg);
-          setTimeout(function () { label.innerHTML = originalLabelHTML; }, 4000);
-        }
-        console.error('EFOOTBALL_SCAN failed:', err);
-      });
-  }
-
-  return { handle: handle };
-})();
-</script>
-</body>
-</html>""",
-
-    "login.html": """{% extends "base.html" %}
-{% block title %}Admin login{% endblock %}
-{% block content %}
-<h1>Admin login</h1>
-<p class="sub">Only admins can add or delete results.</p>
-<form method="post" class="card" style="max-width:360px">
-  <label for="password">Password</label>
-  <input id="password" type="password" name="password" required autofocus>
-  <div class="actions"><button type="submit">Log in</button></div>
-</form>
-{% endblock %}""",
-
-    "index.html": """{% extends "base.html" %}
-{% block content %}
-<h1>Tournaments</h1>
-<p class="sub">Pick a tournament to see its league table and add results.</p>
-
-{% if tournaments %}
-<div class="grid cols2">
-  {% for t in tournaments %}
-  <a href="{{ url_for('tournament', tid=t['id']) }}" class="card" style="color:inherit;text-decoration:none">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-      <strong style="font-size:1.1rem">{{ t['name'] }}</strong>
-      <span class="badge {{ t['status'] }}">{{ t['status']|capitalize }}</span>
-    </div>
-    <div class="muted" style="margin-top:6px">{{ t['team_count'] }} teams &middot; {{ t['match_count'] }} matches played</div>
-    {% if t['status'] == 'completed' %}
-      <div style="margin-top:8px"><span class="trophy">&#127942;</span> {{ t['winner_name'] }}
-        <span class="muted">({{ t['winner_points'] }} pts)</span></div>
-    {% endif %}
-  </a>
-  {% endfor %}
-</div>
-{% else %}
-<div class="card muted">No tournaments yet.{% if is_admin() %} Create your first one below.{% endif %}</div>
-{% endif %}
-
-{% if is_admin() %}
-<h2>Create a new tournament</h2>
-<form method="post" action="{{ url_for('create_tournament') }}" class="card" id="new-tourney">
-  <label for="name">Tournament name</label>
-  <input id="name" name="name" placeholder="e.g. Season 1 - Champions League" required maxlength="80">
-
-  {% if known_teams %}
-  <div style="height:16px"></div>
-  <label>Pick teams from previous tournaments ({{ known_teams|length }} known)</label>
-  <input type="text" id="team-filter" placeholder="&#128269; Filter teams..." style="margin-bottom:8px">
-  <div class="card" style="max-height:230px;overflow-y:auto;padding:10px 12px;background:#0e1626">
-    <div id="pick-list">
-      {% for kt in known_teams %}
-      <label class="pick-row" data-name="{{ kt['name']|lower }}"
-             style="display:flex;align-items:center;gap:8px;padding:5px 0;margin:0;cursor:pointer">
-        <input type="checkbox" name="existing_teams" value="{{ kt['name'] }}" style="width:auto">
-        <span>{{ kt['name']|emoji }} {{ kt['name'] }}</span>
-        {% if kt['titles'] %}<span class="trophy" title="{{ kt['titles'] }} title(s)">&#127942;{{ kt['titles'] }}</span>{% endif %}
-        <span class="muted" style="font-size:.75rem;margin-left:auto">{{ kt['tournaments'] }} tournament{{ '' if kt['tournaments'] == 1 else 's' }}</span>
-      </label>
-      {% endfor %}
-    </div>
-  </div>
-  <div style="display:flex;gap:14px;align-items:center;margin-top:2px">
-    <span class="muted" style="font-size:.8rem"><span id="pick-count">0</span> selected</span>
-    <a href="#" id="pick-clear" style="font-size:.8rem">Clear picks</a>
-  </div>
-  {% endif %}
-
-  <div style="height:16px"></div>
-  <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:10px">
-    <label for="teams" style="margin-bottom:0">New teams (one per line, or comma separated)</label>
-    <a href="#" id="surprise-me" style="font-size:.8rem;white-space:nowrap">&#127922; Surprise me</a>
-  </div>
-  <div style="height:4px"></div>
-  <textarea id="teams" name="teams" placeholder="Real Madrid&#10;Barcelona&#10;Liverpool&#10;Bayern"></textarea>
-  <div class="actions"><button type="submit">Create tournament</button></div>
-</form>
-<script>
-(function(){
-  var form = document.getElementById('new-tourney');
-  if (!form) return;
-  var filter = document.getElementById('team-filter');
-  var countEl = document.getElementById('pick-count');
-  var clearLink = document.getElementById('pick-clear');
-  var boxes = form.querySelectorAll('input[name="existing_teams"]');
-
-  function updateCount(){
-    if (!countEl) return;
-    var n = 0;
-    boxes.forEach(function(b){ if (b.checked) n++; });
-    countEl.textContent = n;
-  }
-  boxes.forEach(function(b){ b.addEventListener('change', updateCount); });
-  updateCount();
-
-  if (filter) {
-    filter.addEventListener('input', function(){
-      var q = filter.value.trim().toLowerCase();
-      document.querySelectorAll('.pick-row').forEach(function(row){
-        row.style.display = row.getAttribute('data-name').indexOf(q) !== -1 ? 'flex' : 'none';
-      });
-    });
-  }
-  if (clearLink) {
-    clearLink.addEventListener('click', function(e){
-      e.preventDefault();
-      boxes.forEach(function(b){ b.checked = false; });
-      updateCount();
-    });
-  }
-
-  // "Surprise me": a squad of fun fictional club names, dropped straight
-  // into the new-teams box so nobody has to stare at a blank textarea.
-  var SQUADS = [
-    "Thunder United,Crimson Hawks,Iron Wolves,Sunset FC,Midnight Rovers,Phantom City,Golden Tigers,Blue Meteors",
-    "Shadow Strikers,Royal Falcons,Volcano FC,Silver Sharks,Night Owls United,Red Comets,Atlas Lions,Storm Riders",
-    "Copper Dragons,Frost Giants FC,Desert Scorpions,Emerald Kings,Neon Panthers,Steel Ravens,Solar Eagles,Lunar Wolves",
-    "Granite City,Velvet Jaguars,Obsidian United,Coral Reef FC,Arctic Foxes,Crimson Phoenix,Iron Bulls,Pacific Storm"
-  ];
-  var surprise = document.getElementById('surprise-me');
-  var teamsBox = document.getElementById('teams');
-  if (surprise && teamsBox) {
-    surprise.addEventListener('click', function(e){
-      e.preventDefault();
-      var squad = SQUADS[Math.floor(Math.random() * SQUADS.length)];
-      teamsBox.value = squad.split(',').join('\\n');
-    });
-  }
-})();
-</script>
-{% endif %}
-{% endblock %}""",
-
-    "tournament.html": """{% extends "base.html" %}
-{% block title %}{{ t['name'] }}{% endblock %}
-{% block content %}
-<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
-  <div>
-    <h1>{{ t['name'] }}</h1>
-    <p class="sub">
-      <span class="badge {{ t['status'] }}">{{ t['status']|capitalize }}</span>
-      &nbsp;{{ table|length }} teams &middot; {{ match_count }} matches played
-    </p>
-    {% if vibe %}<p class="muted" style="margin:2px 0 0;font-size:.85rem">&#127881; {{ vibe }}</p>{% endif %}
-  </div>
-</div>
-
-{% if t['status'] == 'completed' %}
-<div class="card champ" data-party="{{ t['id'] }}" onclick="launchConfetti()" title="Click for confetti!" style="border-color:#5a4a18;margin-bottom:16px">
-  <span class="trophy">&#127942;</span> <strong>Champion: {{ t['winner_name'] }}</strong>
-  <span class="muted">({{ t['winner_points'] }} pts)</span><br>
-  <span class="muted">Top scoring team: {{ t['top_scorer_name'] }} ({{ t['top_scorer_goals'] }} goals)
-  &middot; Finished {{ t['finished_at'] }}</span>
-</div>
-{% endif %}
-
-<div class="grid cols4">
-  <div class="card stat"><div class="label">Leader</div>
-    <div class="value">{% if match_count %}{{ table[0]['name'] }}{% else %}-{% endif %}</div>
-    <div class="small">{% if match_count %}{{ table[0]['pts'] }} pts{% endif %}</div></div>
-  <div class="card stat"><div class="label">Top scoring team</div>
-    <div class="value">{% if match_count %}{{ scorers[0]['name'] }}{% else %}-{% endif %}</div>
-    <div class="small">{% if match_count %}{{ scorers[0]['gf'] }} goals{% endif %}</div></div>
-  <div class="card stat"><div class="label">Best defence</div>
-    <div class="value">{% if best_defence %}{{ best_defence['name'] }}{% else %}-{% endif %}</div>
-    <div class="small">{% if best_defence %}{{ best_defence['ga'] }} conceded{% endif %}</div></div>
-  <div class="card stat"><div class="label">Matches played</div>
-    <div class="value">{{ match_count }}</div></div>
-</div>
-
-{% if awards %}
-<h2>&#127941; Fun awards</h2>
-<div class="grid cols4">
-  {% for icon, title, who, sub in awards %}
-  <div class="card stat award"><div class="label">{{ icon }} {{ title }}</div>
-    <div class="value">{{ who }}</div><div class="small">{{ sub }}</div></div>
-  {% endfor %}
-</div>
-{% endif %}
-
-<h2>League table</h2>
-{% if title_race and t['status'] == 'ongoing' %}
-<div class="card race" style="margin-bottom:12px">
-  {% if title_race['clinched'] %}&#128081; <strong>{{ title_race['clinched'] }}</strong> have clinched the title. Nobody can catch them!
-  {% else %}&#127937; Title race: <strong>{{ title_race['alive'] }}</strong> teams can still win the league.{% endif %}
-</div>
-{% endif %}
-<div class="card scroll" style="padding:6px 10px">
-<table>
-  <thead><tr>
-    <th>#</th><th class="team">Team</th><th>P</th><th>W</th><th>D</th><th>L</th>
-    <th>GF</th><th>GA</th><th>GD</th><th>Pts</th><th>Form</th>
-  </tr></thead>
-  <tbody>
-  {% for r in table %}
-    <tr class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
-      <td class="pos">{{ r['pos'] }}{% if r['move'] > 0 %}<span class="up" title="Up since last result">&#9650;{{ r['move'] }}</span>{% elif r['move'] < 0 %}<span class="down" title="Down since last result">&#9660;{{ -r['move'] }}</span>{% endif %}</td>
-      <td class="team">{{ r['name']|emoji }} <strong>{{ r['name'] }}</strong>
-        {% if r['badge'] %}<span class="{{ 'flame' if r['badge'] == '🔥' else '' }}" title="{{ r['badge_tip'] }}">{{ r['badge'] }}</span>{% endif %}
-        {% if r['title_status'] == 'clinched' %}<span title="Champions!">&#128081;</span>{% elif r['title_status'] == 'out' %}<span class="muted" title="Can no longer catch the leader">&#10006;</span>{% endif %}</td>
-      <td>{{ r['p'] }}</td><td>{{ r['w'] }}</td><td>{{ r['d'] }}</td><td>{{ r['l'] }}</td>
-      <td>{{ r['gf'] }}</td><td>{{ r['ga'] }}</td>
-      <td class="{{ 'pos-gd' if r['gd'] > 0 else ('neg-gd' if r['gd'] < 0 else '') }}">{{ '%+d'|format(r['gd']) if r['gd'] != 0 else 0 }}</td>
-      <td class="pts">{{ r['pts'] }}</td>
-      <td class="form">{% for f in r['form'] %}<span class="{{ f }}">{{ f }}</span>{% endfor %}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
-</div>
-<p class="muted" style="font-size:.8rem">Win = 3 pts, draw = 1 pt. Ties are broken by goal difference, then goals scored.
-  &#128293; 3+ wins in a row &middot; &#129398; 3+ defeats in a row &middot; &#128737;&#65039; unbeaten in 5 &middot; &#9650;&#9660; movement since the last result.</p>
-
-{% if is_admin() and t['status'] == 'ongoing' %}
-<h2>Add match result</h2>
-<form method="post" action="{{ url_for('add_match', tid=t['id']) }}" class="card">
-  <div class="scan-widget">
-    <label class="scan-btn">&#128247; Scan match screenshot
-      <input type="file" accept="image/*" onchange="EFOOTBALL_SCAN.handle(this)">
-    </label>
-    <span class="muted" style="font-size:.78rem">Upload an eFootball result screen to auto-fill the score (and stats, if readable) below &mdash; always double-check the numbers before saving.</span>
-  </div>
-  <div class="row">
-    <div><label for="home_id">Home team</label>
-      <select id="home_id" name="home_id" required>
-        <option value="" disabled selected>Select</option>
-        {% for x in teams %}<option value="{{ x['id'] }}">{{ x['name'] }}</option>{% endfor %}
-      </select></div>
-    <div><label for="home_goals">Goals</label>
-      <input id="home_goals" type="number" name="home_goals" min="0" max="99" value="0" required></div>
-    <div><label for="away_goals">Goals</label>
-      <input id="away_goals" type="number" name="away_goals" min="0" max="99" value="0" required></div>
-    <div><label for="away_id">Away team</label>
-      <select id="away_id" name="away_id" required>
-        <option value="" disabled selected>Select</option>
-        {% for x in teams %}<option value="{{ x['id'] }}">{{ x['name'] }}</option>{% endfor %}
-      </select></div>
-  </div>
-  <div class="actions"><button type="submit">Save result</button></div>
-</form>
-{% endif %}
-
-<h2>Fixtures</h2>
-<div class="card">
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-    <span class="muted">
-      {% if fixtures_total %}{{ fixtures_played }} of {{ fixtures_total }} fixtures played
-      {% else %}No fixtures yet. Each pair of teams plays one game.{% endif %}
-    </span>
-    {% if is_admin() and t['status'] == 'ongoing' %}
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <form method="post" action="{{ url_for('generate_fixtures', tid=t['id']) }}"
-            {% if fixtures_total %}onsubmit="return confirm('Regenerate fixtures? Unplayed fixtures will be reshuffled; played results are kept.')"{% endif %}>
-        <button type="submit">{% if fixtures_total %}Regenerate{% else %}Generate fixtures{% endif %}</button></form>
-      {% if fixtures_total %}
-      <form method="post" action="{{ url_for('clear_fixtures', tid=t['id']) }}"
-            onsubmit="return confirm('Remove all fixtures? Played results are kept.')">
-        <button class="secondary" type="submit">Clear</button></form>
-      {% endif %}
-    </div>
-    {% endif %}
-  </div>
-  {% if fixtures_total and fixtures_played < fixtures_total %}
-  <div class="muted" style="font-size:.75rem;margin-top:8px">&#128302; The % next to upcoming fixtures is each team's Elo win chance, based on all past results.</div>
-  {% endif %}
-  {% for round_no, fx in rounds %}
-  <div style="margin-top:16px">
-    <div class="fx-round">Round {{ round_no }}</div>
-    {% for f in fx %}
-    <div class="fx {{ 'done' if f['match_id'] else '' }}">
-      <span class="h">{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ f['ph'] }}%</span>{% endif %}{{ f['home_name'] }} {{ f['home_name']|emoji }}</span>
-      {% if f['match_id'] %}
-        <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
-        <span>{{ f['away_name']|emoji }} {{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
-        <span class="badge completed" style="background:#12301f;color:#9be6b8">Played</span>
-      {% elif is_admin() and t['status'] == 'ongoing' %}
-        <form method="post" action="{{ url_for('fixture_result', fid=f['id']) }}" id="fx{{ f['id'] }}">
-          <input type="number" name="home_goals" min="0" max="99" value="0" required aria-label="Home goals">
-          <span class="vs">-</span>
-          <input type="number" name="away_goals" min="0" max="99" value="0" required aria-label="Away goals">
-          <label class="fx-scan" title="Scan screenshot to auto-fill this score">&#128247;
-            <input type="file" accept="image/*" onchange="EFOOTBALL_SCAN.handle(this)">
-          </label>
-        </form>
-        <span>{{ f['away_name']|emoji }} {{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
-        <button class="small" type="submit" form="fx{{ f['id'] }}">Save</button>
-      {% else %}
-        <span class="vs">vs</span>
-        <span>{{ f['away_name']|emoji }} {{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
-        <span class="muted" style="font-size:.8rem">Upcoming</span>
-      {% endif %}
-    </div>
-    {% endfor %}
-  </div>
-  {% endfor %}
-</div>
-
-<div class="grid cols2">
-  <div>
-    <h2>Top scoring teams</h2>
-    <div class="card">
-      {% set maxgf = scorers[0]['gf'] if scorers and scorers[0]['gf'] > 0 else 1 %}
-      {% for r in scorers[:8] %}
-      <div style="margin-bottom:10px">
-        <div style="display:flex;justify-content:space-between">
-          <span>{{ loop.index }}. {{ r['name']|emoji }} {{ r['name'] }}</span><strong>{{ r['gf'] }}</strong></div>
-        <div class="bar"><div style="width:{{ (r['gf'] / maxgf * 100)|round|int }}%"></div></div>
-      </div>
-      {% endfor %}
-    </div>
-  </div>
-  <div>
-    <h2>Results</h2>
-    <div class="card">
-      {% if matches %}
-        {% for m in matches %}
-        <div class="match">
-          <div style="flex:1">
-            <span>{{ m['home_name']|emoji }} {{ m['home_name'] }}</span>
-            <span class="score">{{ m['home_goals'] }} - {{ m['away_goals'] }}</span>
-            <span>{{ m['away_name']|emoji }} {{ m['away_name'] }}</span>
-            {% if m['tag'] %}<span class="tag">{{ m['tag'] }}</span>{% endif %}
-            <div class="muted" style="font-size:.75rem">
-              {{ m['played_at'] }}
-              {% if m['stats'] %}
-              <details style="display:inline">
-                <summary class="stats-toggle" style="display:inline-block">&#128202; Stats</summary>
-                <div class="scan-preview">
-                  {% for key, label, suffix in stat_fields %}
-                    {% if m['stats'][key] %}
-                    {% set home_v, away_v = m['stats'][key] %}
-                    {% set tot = (home_v + away_v) if (home_v + away_v) else 1 %}
-                    <div class="statrow">
-                      <span class="right">{{ home_v|round|int }}{{ suffix }}</span>
-                      <span class="bar2">
-                        <span class="l" style="width:{{ (home_v / tot * 100)|round|int }}%"></span>
-                        <span class="r" style="width:{{ (away_v / tot * 100)|round|int }}%"></span>
-                      </span>
-                      <span>{{ away_v|round|int }}{{ suffix }}</span>
-                    </div>
-                    <div class="muted" style="font-size:.65rem;text-align:center;margin-top:-4px">{{ label }}</div>
-                    {% endif %}
-                  {% endfor %}
-                </div>
-              </details>
-              {% endif %}
-            </div>
-          </div>
-          {% if is_admin() and t['status'] == 'ongoing' %}
-          <div style="display:flex;gap:6px;flex-shrink:0;align-items:flex-start">
-            <details>
-              <summary class="small" style="display:inline-block;padding:4px 10px;border-radius:8px;background:#2a3858;cursor:pointer;font-size:.8rem">Edit</summary>
-              <form method="post" action="{{ url_for('edit_match', mid=m['id']) }}" class="edit-row" style="margin-top:8px">
-                <input type="number" name="home_goals" min="0" max="99" value="{{ m['home_goals'] }}" required aria-label="Home goals">
-                <span class="vs">-</span>
-                <input type="number" name="away_goals" min="0" max="99" value="{{ m['away_goals'] }}" required aria-label="Away goals">
-                <button class="small" type="submit">Save</button>
-              </form>
-            </details>
-            <form method="post" action="{{ url_for('delete_match', mid=m['id']) }}"
-                  onsubmit="return confirm('Delete this result?')">
-              <button class="danger small" type="submit">Delete</button>
-            </form>
-          </div>
-          {% endif %}
-        </div>
-        {% endfor %}
-      {% else %}<span class="muted">No matches played yet.</span>{% endif %}
-    </div>
-  </div>
-</div>
-
-{% if is_admin() %}
-<div class="actions">
-  {% if t['status'] == 'ongoing' %}
-  <form method="post" action="{{ url_for('finish_tournament', tid=t['id']) }}"
-        onsubmit="return confirm('Finish the tournament and save the champion and top scoring team?')">
-    <button type="submit">&#127942; Finish tournament &amp; save winner</button></form>
-  {% else %}
-  <form method="post" action="{{ url_for('reopen_tournament', tid=t['id']) }}">
-    <button class="secondary" type="submit">Reopen tournament</button></form>
-  {% endif %}
-  <form method="post" action="{{ url_for('delete_tournament', tid=t['id']) }}"
-        onsubmit="return confirm('Delete this whole tournament and all its results?')">
-    <button class="danger" type="submit">Delete tournament</button></form>
-</div>
-{% endif %}
-{% endblock %}""",
-
-    "hall.html": """{% extends "base.html" %}
-{% block title %}Hall of Fame{% endblock %}
-{% block content %}
-<h1>&#127942; Hall of Fame</h1>
-<p class="sub">League winners and top scoring teams from every finished tournament.</p>
-
-{% if records %}
-<h2>&#128220; Record books</h2>
-<div class="grid cols4">
-  {% for icon, title, who, sub in records %}
-  <div class="card stat award"><div class="label">{{ icon }} {{ title }}</div>
-    <div class="value">{{ who }}</div><div class="small">{{ sub }}</div></div>
-  {% endfor %}
-</div>
-{% endif %}
-
-<h2>League winners</h2>
-<div class="card scroll" style="padding:6px 10px">
-{% if champions %}
-<table>
-  <thead><tr><th class="team">Tournament</th><th class="team">Champion</th><th>Pts</th>
-    <th class="team">Top scoring team</th><th>Goals</th><th class="team">Finished</th></tr></thead>
-  <tbody>
-  {% for c in champions %}
-    <tr>
-      <td class="team"><a href="{{ url_for('tournament', tid=c['id']) }}">{{ c['name'] }}</a></td>
-      <td class="team"><span class="trophy">&#127942;</span> {{ c['winner_name']|emoji }} <strong>{{ c['winner_name'] }}</strong></td>
-      <td>{{ c['winner_points'] }}</td>
-      <td class="team">{{ c['top_scorer_name']|emoji }} {{ c['top_scorer_name'] }}</td>
-      <td>{{ c['top_scorer_goals'] }}</td>
-      <td class="team muted">{{ c['finished_at'] }}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
-{% else %}<p class="muted" style="padding:8px">No finished tournaments yet. Finish one from its page to record the winner.</p>{% endif %}
-</div>
-
-<h2>All-time team records</h2>
-<div class="card scroll" style="padding:6px 10px">
-{% if all_time %}
-<table>
-  <thead><tr><th>#</th><th class="team">Team</th><th>Titles</th><th>Top scorer awards</th>
-    <th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th title="Elo power rating, everyone starts at 1000">&#9889; Elo</th></tr></thead>
-  <tbody>
-  {% for s in all_time %}
-    <tr>
-      <td class="pos">{{ loop.index }}</td>
-      <td class="team">{{ s['name']|emoji }} <strong>{{ s['name'] }}</strong></td>
-      <td>{% if s['titles'] %}<span class="trophy">&#127942;</span> {{ s['titles'] }}{% else %}0{% endif %}</td>
-      <td>{{ s['scorer_awards'] }}</td>
-      <td>{{ s['p'] }}</td><td>{{ s['w'] }}</td><td>{{ s['d'] }}</td><td>{{ s['l'] }}</td>
-      <td>{{ s['gf'] }}</td><td>{{ s['ga'] }}</td><td><strong>{{ s['elo'] }}</strong></td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
-{% else %}<p class="muted" style="padding:8px">No data yet.</p>{% endif %}
-</div>
-<p class="muted" style="font-size:.8rem">Teams are matched across tournaments by name (case-insensitive).
-  &#9889; Elo is a power rating built from every result ever played: beat strong teams and it climbs, big wins move it more.</p>
-{% endblock %}""",
-
-    "h2h.html": """{% extends "base.html" %}
-{% block title %}Head to head{% endblock %}
-{% block content %}
-<h1>&#9876;&#65039; Head to head</h1>
-<p class="sub">Pick any two teams to see their all-time rivalry across every tournament.</p>
-<form method="get" class="card">
-  <div class="row2">
-    <div><label for="a">Team A</label>
-      <select id="a" name="a" required>
-        <option value="" disabled {{ 'selected' if not a }}>Select</option>
-        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == a }}>{{ n|emoji }} {{ n }}</option>{% endfor %}
-      </select></div>
-    <div class="vsbig">VS</div>
-    <div><label for="b">Team B</label>
-      <select id="b" name="b" required>
-        <option value="" disabled {{ 'selected' if not b }}>Select</option>
-        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == b }}>{{ n|emoji }} {{ n }}</option>{% endfor %}
-      </select></div>
-  </div>
-  <div class="actions"><button type="submit">Settle it &#9876;&#65039;</button></div>
-</form>
-
-{% if res %}
-<div class="card" style="margin-top:16px">
-  <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
-    <strong>{{ res['an']|emoji }} {{ res['an'] }}</strong><span class="muted">{{ res['total'] }} meeting{{ '' if res['total'] == 1 else 's' }}</span><strong>{{ res['bn'] }} {{ res['bn']|emoji }}</strong>
-  </div>
-  {% if res['total'] %}
-  <div class="h2h-bar">
-    <div class="a" style="width:{{ res['apct'] }}%">{{ res['aw'] if res['aw'] else '' }}</div>
-    <div class="d" style="width:{{ res['dpct'] }}%">{{ res['d'] if res['d'] else '' }}</div>
-    <div class="b" style="width:{{ res['bpct'] }}%">{{ res['bw'] if res['bw'] else '' }}</div>
-  </div>
-  <div style="display:flex;justify-content:space-between" class="muted">
-    <span>{{ res['agf'] }} goals</span><span>draws in grey</span><span>{{ res['bgf'] }} goals</span>
-  </div>
-  {% else %}
-  <p class="muted">These two have never met. Time to schedule a derby!</p>
-  {% endif %}
-  <p style="margin-bottom:0">&#128302; Elo says: <strong>{{ res['an'] }} {{ res['ea'] }}%</strong> vs <strong>{{ res['bn'] }} {{ 100 - res['ea'] }}%</strong></p>
-</div>
-
-{% if res['meetings'] %}
-<h2>Past meetings</h2>
-<div class="card">
-  {% for m in res['meetings'] %}
-  <div class="match"><div style="flex:1">
-    <span>{{ m['hn'] }}</span><span class="score">{{ m['hg'] }} - {{ m['ag'] }}</span><span>{{ m['an'] }}</span>
-    <span class="tag">{{ m['tn'] }}</span>
-    <div class="muted" style="font-size:.75rem">{{ m['played_at'] }}</div></div></div>
-  {% endfor %}
-</div>
-{% endif %}
-{% elif a and b %}
-<p class="muted" style="margin-top:14px">Pick two different teams.</p>
-{% endif %}
-{% endblock %}""",
-}
-
-app.jinja_env.loader = DictLoader(TEMPLATES)
-
 # Make sure tables exist whether run with `python app.py` or a WSGI server.
 init_db()
 
+@app.errorhandler(400)
+@app.errorhandler(403)
+@app.errorhandler(404)
+@app.errorhandler(413)
+def error_page(error):
+    messages = {
+        400: "Open the page again and retry.",
+        403: "Only the league owner can make this change.",
+        404: "This page is unavailable to your account.",
+        413: "The submitted form is too large.",
+    }
+    return render_template("error.html", status=error.code, message=messages[error.code]), error.code
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)), debug=False)
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 8080)), debug=False)

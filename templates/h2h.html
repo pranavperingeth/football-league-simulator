@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Head to head{% endblock %}
+{% block content %}
+<h1>&#9876;&#65039; Head to head</h1>
+<p class="sub">Compare two teams across your leagues.</p>
+<form method="get" class="card">
+  <div class="row2">
+    <div><label for="a">Team A</label>
+      <select id="a" name="a" required>
+        <option value="" disabled {{ 'selected' if not a }}>Select</option>
+        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == a }}>{{ n|emoji }} {{ n }}</option>{% endfor %}
+      </select></div>
+    <div class="vsbig">VS</div>
+    <div><label for="b">Team B</label>
+      <select id="b" name="b" required>
+        <option value="" disabled {{ 'selected' if not b }}>Select</option>
+        {% for k, n in options %}<option value="{{ k }}" {{ 'selected' if k == b }}>{{ n|emoji }} {{ n }}</option>{% endfor %}
+      </select></div>
+  </div>
+  <div class="actions"><button type="submit">Compare teams</button></div>
+</form>
+
+{% if res %}
+<div class="card" style="margin-top:16px">
+  <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
+    <strong>{{ res['an']|emoji }} {{ res['an'] }}</strong><span class="muted">{{ res['total'] }} meeting{{ '' if res['total'] == 1 else 's' }}</span><strong>{{ res['bn'] }} {{ res['bn']|emoji }}</strong>
+  </div>
+  {% if res['total'] %}
+  <div class="h2h-bar">
+    <div class="a" style="width:{{ res['apct'] }}%">{{ res['aw'] if res['aw'] else '' }}</div>
+    <div class="d" style="width:{{ res['dpct'] }}%">{{ res['d'] if res['d'] else '' }}</div>
+    <div class="b" style="width:{{ res['bpct'] }}%">{{ res['bw'] if res['bw'] else '' }}</div>
+  </div>
+  <div style="display:flex;justify-content:space-between" class="muted">
+    <span>{{ res['agf'] }} goals</span><span>draws in grey</span><span>{{ res['bgf'] }} goals</span>
+  </div>
+  {% else %}
+  <p class="muted">These two have never met. Time to schedule a derby!</p>
+  {% endif %}
+  <p style="margin-bottom:0">&#128302; Elo says: <strong>{{ res['an'] }} {{ res['ea'] }}%</strong> vs <strong>{{ res['bn'] }} {{ 100 - res['ea'] }}%</strong></p>
+</div>
+
+{% if res['meetings'] %}
+<h2>Past meetings</h2>
+<div class="card">
+  {% for m in res['meetings'] %}
+  <div class="match"><div style="flex:1">
+    <span>{{ m['hn'] }}</span><span class="score">{{ m['hg'] }} - {{ m['ag'] }}</span><span>{{ m['an'] }}</span>
+    <span class="tag">{{ m['tn'] }}</span>
+    <div class="muted" style="font-size:.75rem">{{ m['played_at'] }}</div></div></div>
+  {% endfor %}
+</div>
+{% endif %}
+{% elif a and b %}
+<p class="muted" style="margin-top:14px">Choose two different teams from your leagues.</p>
+{% endif %}
+{% endblock %}

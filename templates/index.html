@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <div class="hero-content">
+    <h1>My leagues</h1>
+    <p>Create a league or join your friends with an invite code.</p>
+    <div class="actions">
+      <a class="btn" href="{{ url_for('create_tournament') }}"><span aria-hidden="true">＋</span> Create league</a>
+      <a class="btn secondary" href="{{ url_for('join_league') }}">Join with a code</a>
+    </div>
+  </div>
+</section>
+{% if tournaments %}
+<section aria-labelledby="league-list">
+  <div class="section-heading"><h2 id="league-list">Your leagues</h2><span class="muted">{{ tournaments|length }} {{ 'league' if tournaments|length == 1 else 'leagues' }}</span></div>
+  <div class="league-grid">
+    {% for league in tournaments %}
+      <a class="card league-card" href="{{ url_for('tournament', tid=league['id']) }}">
+        <div class="league-card-top">
+          <span class="league-mark" aria-hidden="true">{{ league['name'][0]|upper }}</span>
+          <span class="badge {{ league['status'] }}">{{ 'Active' if league['status'] == 'ongoing' else 'Completed' }}</span>
+        </div>
+        <h3>{{ league['name'] }}</h3>
+        <p>{{ league['team_count'] }} teams <span aria-hidden="true">·</span> {{ league['match_count'] }} {{ 'result' if league['match_count'] == 1 else 'results' }} <span aria-hidden="true">·</span> {{ league['member_count'] }} {{ 'member' if league['member_count'] == 1 else 'members' }}</p>
+        <div class="league-card-foot"><span>{{ league['role']|capitalize }}</span><span class="league-arrow" aria-hidden="true">↗</span></div>
+      </a>
+    {% endfor %}
+  </div>
+</section>
+{% else %}
+<section class="card empty">
+  <h2>No leagues yet</h2>
+  <p class="muted">Leagues you create or join will appear here.</p>
+</section>
+{% endif %}
+{% endblock %}

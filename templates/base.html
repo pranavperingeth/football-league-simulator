@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10111a">
+  <title>{% block title %}My leagues{% endblock %} · Matchday</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='components.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  {% block scripts %}{% endblock %}
+</head>
+{% macro csrf_field() %}<input type="hidden" name="_csrf" value="{{ csrf_token() }}">{% endmacro %}
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="{{ url_for('index') }}"><span class="brand-mark" aria-hidden="true">M</span> Matchday</a>
+    {% if g.user %}
+      <nav aria-label="Main navigation">
+        {% for endpoint, label in [('index', 'My leagues'), ('hall_of_fame', 'Hall of Fame'), ('head_to_head', 'Head to Head')] %}
+          <a href="{{ url_for(endpoint) }}" {% if request.endpoint == endpoint or (endpoint == 'index' and request.endpoint in ['tournament', 'create_tournament', 'join_league']) %}aria-current="page"{% endif %}>{{ label }}</a>
+        {% endfor %}
+      </nav>
+      <details class="account">
+        <summary aria-label="Account menu"><span class="avatar" aria-hidden="true">{{ g.user['name'][0]|upper }}</span><span class="account-name">{{ g.user['name'] }}</span><span aria-hidden="true">⌄</span></summary>
+        <div class="account-menu card">
+          <strong>{{ g.user['name'] }}</strong>
+          <p class="muted">{{ g.user['email'] }}</p>
+          {% if google_enabled and not g.user['google_connected'] %}
+            <form method="post" action="{{ url_for('google_start') }}">{{ csrf_field() }}<button type="submit" class="secondary">Connect Google</button></form>
+          {% endif %}
+          <form method="post" action="{{ url_for('logout') }}">{{ csrf_field() }}<button type="submit" class="secondary">Sign out</button></form>
+        </div>
+      </details>
+    {% else %}
+      <div class="nav-actions">
+        <a class="text-action" href="{{ url_for('login') }}">Sign in</a>
+        <a class="btn" href="{{ url_for('register') }}">Create account</a>
+      </div>
+    {% endif %}
+  </div>
+</header>
+<main class="wrap" id="content">
+  {% for cat, msg in get_flashed_messages(with_categories=true) %}
+    <div class="flash {{ cat }}" role="{{ 'alert' if cat == 'error' else 'status' }}">{{ msg }}</div>
+  {% endfor %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

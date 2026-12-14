@@ -1,93 +1,88 @@
-eFootball League Manager
+# Matchday · eFootball League Manager
 
-A small website with a database for running eFootball tournaments. Enter the result after each match and the league table updates automatically. Winners and top scoring teams are saved permanently.
+Matchday uses Flask, Jinja, SQLite, and plain CSS and JavaScript. Each account has a dashboard for the leagues it owns or joins. Create a league with at least two teams, then open **Invite players** on the league page to copy its join code. Friends can sign in, choose **Join with a code**, and enter the code to add that league to their dashboard.
 
-Built with Flask and SQLite, in a single file (app.py). There is no database server to install.
+Owners manage fixtures, add and correct results, and finish or reopen leagues. Members can read standings, fixtures, and results. Replacing a join code disables the old code and keeps current members enrolled. The Hall of Fame and Head to Head only use leagues the signed-in account can access.
 
-Features
-Create any number of tournaments, each with its own set of teams
-Add a match result (home team, away team, goals) and the league table updates instantly
-League table with Pos, Team, P, W, D, L, GF, GA, GD, Pts and the last 5 results (W/D/L)
-Top scoring teams ranking, plus cards for the leader, top scoring team and best defence
-Match history with the option to delete a wrong result (the table recalculates)
-Finish a tournament to save its champion and top scoring team
-Reopen a finished tournament if you finished it by mistake
-Hall of Fame page with every past winner and all-time team records (titles, top-scorer awards, W/D/L, goals)
-Optional admin password, so everyone can view but only you can edit
-Requirements
-Python 3.8 or newer
-Flask
-Setup and run
-bash
-pip install flask
+The table awards three points for a win and one for a draw. Ties are broken by goal difference, goals scored, then team name. Manual score entry works without an external service. The optional screenshot scanner downloads its OCR engine in the browser and processes the image there.
+
+## Run locally
+
+Use Python 3.10 or later.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 python app.py
+```
 
-Open http://localhost:5000 in your browser.
+Open `http://127.0.0.1:8080` and create an account. Accounts can use email and password or Google sign-in when Google is configured. The app does not send email verification or password-reset messages.
 
-The database file efootball.db is created automatically in the same folder the first time you run the app.
+| Variable | Purpose |
+| --- | --- |
+| `EFOOTBALL_DB` | SQLite path. Defaults to `efootball.db` next to `app.py`. |
+| `SECRET_KEY` | Random session-signing secret. Set a stable value to keep sessions across restarts. Local runs without a key generate one in memory. |
+| `EFOOTBALL_SECURE_COOKIES` | Set to `1` for HTTPS deployments. Requires a `SECRET_KEY` of at least 32 characters. |
+| `EFOOTBALL_PYTHONANYWHERE` | Set to `1` only behind the PythonAnywhere load balancer, which sets the [client IP header](https://help.pythonanywhere.com/pages/WebAppClientIPAddresses/). |
+| `PORT` | Local development port. Defaults to `8080`. |
 
-How to use
-On the Tournaments page, enter a name and the teams (one per line, or comma separated), then click Create tournament.
-Open the tournament. Under Add match result, choose the home and away team, enter the goals and click Save result.
-Repeat after every match. The league table, top scoring teams and stat cards update automatically.
-Made a mistake? Click Delete next to the result in the Results list and add it again.
-When the league is over, click Finish tournament & save winner. The champion and the top scoring team are stored and appear on the Hall of Fame page.
-Table rules
-Win = 3 points, draw = 1 point, loss = 0
-Teams are ranked by points, then goal difference, then goals scored, then name
-Head-to-head is not used as a tiebreaker
-The same two teams can play each other more than once (for example in a double round-robin)
-The champion is the team in 1st place when you finish the tournament
-The top scoring team is the team with the most goals scored (GF)
-On the Hall of Fame page, teams are matched across tournaments by name (case-insensitive), so use the same spelling each season
-Configuration (optional)
+## Enable Google sign-in
 
-Set these as environment variables before running:
+Create a **Web application** OAuth client in [Google Cloud](https://console.cloud.google.com/auth/clients) and configure its consent screen. Add the exact callback URL under **Authorized redirect URIs**. For PythonAnywhere, use `https://YOUR_USERNAME.pythonanywhere.com/auth/google/callback` with your actual host. For local development on the default port, use `http://127.0.0.1:8080/auth/google/callback` and open the site at that same host and port.
 
-Variable	Purpose	Default
-ADMIN_PASSWORD	If set, only logged-in admins can create tournaments and add or delete results. Everyone else can view.	not set (anyone can edit)
-SECRET_KEY	Secret used to sign login sessions. Set this to a long random string when using ADMIN_PASSWORD.	a built-in placeholder
-EFOOTBALL_DB	Path of the SQLite database file	efootball.db next to app.py
-PORT	Port to run on	5000
+Set these environment variables before importing or running the app. On PythonAnywhere, add them to the WSGI file above `from app import app as application` and reload.
 
-Example (Linux / macOS):
+| Variable | Purpose |
+| --- | --- |
+| `GOOGLE_CLIENT_ID` | OAuth client ID from Google Cloud. |
+| `GOOGLE_CLIENT_SECRET` | OAuth client secret. Keep it in your private configuration. |
+| `GOOGLE_REDIRECT_URI` | Exact callback URL registered in Google Cloud. |
 
-bash
-ADMIN_PASSWORD=mypassword SECRET_KEY=some-long-random-string python app.py
+If the consent screen is in Testing, add the Google accounts you intend to use as test users. Existing password users can sign in and choose **Connect Google** from the account menu to link the same verified email address and keep their leagues. [Google OpenID Connect documentation](https://developers.google.com/identity/openid-connect/openid-connect)
 
-Example (Windows PowerShell):
+## Bring your existing leagues across
 
-powershell
-$env:ADMIN_PASSWORD="mypassword"; $env:SECRET_KEY="some-long-random-string"; python app.py
+Keep a backup of your existing SQLite file. Start the updated app against the same database. The app adds the account tables automatically and keeps the existing leagues, teams, fixtures, and scores. Imported leagues stay private until you assign each one to a registered account.
 
-When a password is set, an Admin login link appears in the top navigation.
+After the intended owner registers and you confirm their account, run the following from the project directory using the same database path as the web app. Change the example email to the owner's account email. League 1 is BIGD in the bundled database.
 
-Sharing it
-Same Wi-Fi: the app listens on all network interfaces, so friends can open http://<your-computer-ip>:5000. You may need to allow Python through your firewall.
-Public link: deploy app.py to a host such as Render or PythonAnywhere. Keep the .db file on persistent storage, otherwise results can be lost when the host restarts. If you use a WSGI server such as gunicorn, point it at app:app.
-Always set ADMIN_PASSWORD and SECRET_KEY before putting it on the internet.
-Database
+```bash
+sqlite3 /absolute/path/to/efootball.db 'SELECT id, name FROM tournaments;'
+EFOOTBALL_DB=/absolute/path/to/efootball.db python -m flask --app app assign-league 1 owner@example.com
+```
 
-SQLite file with three tables:
+The assigned league appears on the owner's dashboard with a new join code.
 
-Table	Columns
-tournaments	id, name, status (ongoing / completed), created_at, finished_at, winner_name, winner_points, top_scorer_name, top_scorer_goals
-teams	id, tournament_id, name (unique within a tournament)
-matches	id, tournament_id, home_id, away_id, home_goals, away_goals, played_at
+To reserve an imported league for a Gmail account before its owner signs in, add `--google-only` to the assignment command. This creates an account that activates only after Google verifies the assigned email. The invitation code is created on first Google sign-in. The bundled database already reserves BIGD. If deploying from a separate copy of the database that predates the assignment, repeat the reservation on that copy.
 
-The league table is calculated from the matches table every time a page loads, so it can never get out of sync with the results.
+## Deploy on PythonAnywhere
 
-Backup and reset
-Backup: copy efootball.db somewhere safe.
-Reset everything: stop the app and delete efootball.db. A new empty one is created on the next run.
-Project structure
-efootball-league/
-├── app.py        # the whole app: routes, database code, HTML templates
-├── README.md
-└── efootball.db  # created automatically on first run
-Routes
-Route	Description
-/	List of tournaments and the create form
-/tournament/<id>	League table, add result form, results, top scorers
-/hall-of-fame	Past winners and all-time team records
-/login, /logout	Admin login (only active when ADMIN_PASSWORD is set)
+Follow the [PythonAnywhere guide for existing Flask apps](https://help.pythonanywhere.com/pages/Flask/). Upload the project including `templates/` and `static/` to `/home/YOUR_USERNAME/efootball-laegue`. Pick a supported Python version and match it in the Bash console and the Web tab. For example, with Python 3.13:
+
+```bash
+cd ~/efootball-laegue
+mkvirtualenv --python=/usr/bin/python3.13 matchday
+python -m pip install -r requirements.txt
+python -c 'import secrets; print(secrets.token_hex(32))'
+mkdir -p ~/matchday-data
+```
+
+If you are carrying over results, place your backed-up database at `~/matchday-data/efootball.db` before the first reload. Keep that database outside the code directory so later uploads cannot overwrite it.
+
+In the **Web** tab, add a web app using **Manual configuration** and set the virtualenv to `/home/YOUR_USERNAME/.virtualenvs/matchday`. Replace the contents of the WSGI configuration file linked there with the following, substituting your username and the generated secret. Keep the WSGI file and its secret out of version control.
+
+```python
+import os
+import sys
+
+sys.path.insert(0, "/home/YOUR_USERNAME/efootball-laegue")
+os.environ["EFOOTBALL_DB"] = "/home/YOUR_USERNAME/matchday-data/efootball.db"
+os.environ["SECRET_KEY"] = "paste-the-generated-secret-here"
+os.environ["EFOOTBALL_SECURE_COOKIES"] = "1"
+os.environ["EFOOTBALL_PYTHONANYWHERE"] = "1"
+
+from app import app as application
+```
+
+Enable [Force HTTPS](https://help.pythonanywhere.com/pages/ForcingHTTPS/) and reload the site. Flask serves the static assets through WSGI. You can also map `/static/` to the project's `static/` folder in the Web tab.
