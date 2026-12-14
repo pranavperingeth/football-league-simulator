@@ -77,3 +77,48 @@ class LeagueTest(unittest.TestCase):
             self.client.get('/auth/google/callback')
             with self.client.session_transaction() as session:
                 self.assertEqual(session['user_id'], 1)
+
+    def test_fixture_approval_and_permissions(self):
+        self.post(1, '/tournament/new', name='Cup', teams='North, South', result_mode='admin')
+        tid, code = self.db.execute('SELECT tournament_id, code FROM league_invites').fetchone()
+        path = f'/tournament/{tid}'
+        for uid in (2, 3, 4):
+            self.post(uid, '/join', code=code)
+        fid, home, away = self.db.execute('SELECT id, home_id, away_id FROM fixtures').fetchone()
+        for team, uid in [(home, 2), (away, 3)]:
+            self.post(1, f'{path}/teams/{team}/assign', manager=uid)
+        submit = f'/fixture/{fid}/result'
+        score = dict(home_goals=2, away_goals=1)
+        self.post(2, submit, 403, **score)
+        self.post(1, path + '/limits', result_mode='own')
+        self.post(4, submit, 403, **score)
+        self.post(5, submit, 404, **score)
+        self.post(2, submit, **score)
+        first = self.db.execute('SELECT id FROM result_proposals').fetchone()[0]
+        self.post(3, submit, proposal_id=first, home_goals=3, away_goals=1)
+        second = self.db.execute('SELECT id FROM result_proposals').fetchone()[0]
+        self.post(1, f'/proposal/{first}/review', 409, decision='approve')
+        self.post(2, f'/proposal/{second}/review', 403, decision='approve')
+        self.post(4, path + '/teams', team='West')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM fixtures').fetchone()[0], 3)
+        self.assertIn(b'Awaiting approval', self.owner_page(path))
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM matches').fetchone()[0], 0)
+        self.post(1, f'/proposal/{second}/review', decision='approve')
+        self.post(1, f'/proposal/{second}/review', 409, decision='approve')
+        mid, = self.db.execute('SELECT id FROM matches').fetchone()
+        self.post(2, submit, 403, match_id=mid, **score)
+        self.post(1, path + '/limits', result_mode='any')
+        for decision in ('reject', 'approve'):
+            self.post(4, submit, match_id=mid, **score)
+            pid, = self.db.execute('SELECT id FROM result_proposals').fetchone()
+            self.assertEqual(self.db.execute('SELECT home_goals FROM matches').fetchone()[0], 3)
+            self.post(1, f'/proposal/{pid}/review', decision=decision)
+        self.assertEqual(self.db.execute('SELECT id, home_goals, away_goals FROM matches').fetchall(),
+                         [(mid, 2, 1)])
+        self.post(1, path + '/finish')
+        self.post(2, submit, 403, match_id=mid, **score)
+
+    def owner_page(self, path):
+        with self.client.session_transaction() as session:
+            session['user_id'] = 1
+        return self.client.get(path).data

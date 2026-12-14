@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ t['name'] }}{% endblock %}
  {% block scripts %}
-  {% if role == 'owner' and t['status'] == 'ongoing' %}<script src="{{ url_for('static', filename='scanner.js') }}" defer></script>{% endif %}
+  {% if t.status == 'ongoing' and (role == 'owner' or t.result_mode != 'admin') %}<script src="{{ url_for('static', filename='scanner.js') }}" defer></script>{% endif %}
 {% endblock %}
 {% block content %}
 <a class="back" href="{{ url_for('index') }}">← My leagues</a>
@@ -28,7 +28,7 @@
   {% endif %}
 </div>
 <nav class="section-nav" aria-label="League sections">
-  <a href="#standings">Standings</a><a href="#fixtures">Fixtures</a><a href="#results">Results</a>
+  <a href="#standings">Standings</a><a href="#fixtures">Fixtures{% if role == 'owner' and pending %} · {{ pending|length }} pending{% endif %}</a><a href="#results">Results</a>
   {% if role == 'owner' and t.status == "ongoing" and teams|length >= 2 %}<a href="#add-result">Add a result</a>{% endif %}
   {% if role == 'owner' %}<a href="#manage">Manage</a>{% endif %}
 </nav>
@@ -62,18 +62,31 @@
   {% endif %}
   {% if role == 'owner' %}
     <details class="card roster" id="roster">
-      <summary>Manage teams &amp; limits</summary>
+      <summary>Teams, limits &amp; result permissions</summary>
       <form class="stack" method="post" action="{{ url_for('update_limits', tid=t.id) }}">
         {{ csrf_field() }}
         {% include "_limits.html" %}
-        <button class="secondary" type="submit">Save limits</button>
+        <button class="secondary" type="submit">Save settings</button>
       </form>
       {% if teams %}<p class="muted">Removing a team keeps past results and reshuffles upcoming fixtures. Its manager loses access and cannot rejoin by code. The owner keeps access.</p>{% endif %}
+      {% set assigned = teams|map(attribute='manager_id')|list %}
+      {% set available = members|reject('in', assigned)|list %}
       {% for team in teams %}
+        {% if not team.manager_id and available %}
+          <form class="actions" method="post" action="{{ url_for('assign_manager', tid=t.id, team_id=team.id) }}">
+            {{ csrf_field() }}
+            <label for="manager-{{ team.id }}">Manager for {{ team.name }}</label>
+            <select id="manager-{{ team.id }}" name="manager" required>
+              <option value="">Choose a member</option>
+              {% for uid in available %}<option value="{{ uid }}">{{ members[uid] }} · #{{ uid }}</option>{% endfor %}
+            </select>
+            <button type="submit" class="secondary small">Assign manager</button>
+          </form>
+        {% endif %}
         <form class="roster-row" method="post" action="{{ url_for('remove_team', tid=t.id, team_id=team.id) }}"
               onsubmit="return confirm('Remove this team and revoke its manager’s access? Past results still count.')">
           {{ csrf_field() }}
-          <strong>{{ team.name }}{% if team.manager_id == g.user.id %} · You{% endif %}</strong>
+          <strong>{{ team.name }}{% if team.manager_id %} · {{ members.get(team.manager_id, '') }}{% endif %}</strong>
           <button class="danger small" type="submit" aria-label="Remove {{ team.name }}">Remove</button>
         </form>
       {% endfor %}
@@ -166,6 +179,30 @@
 {% endif %}
 
 <h2 id="fixtures">Fixtures</h2>
+{% if t.status == 'ongoing' %}
+  {% if role == 'owner' and pending %}
+    <section class="card review-list">
+      <h3>Awaiting approval · {{ pending|length }}</h3>
+      {% for f in pending %}
+        <form class="roster-row" method="post" action="{{ url_for('review_result', pid=f.proposal_id) }}">
+          {{ csrf_field() }}
+          <div>
+            <strong>{{ f.home_name }} {{ f.home_score }} – {{ f.away_score }} {{ f.away_name }}</strong>
+            <div class="muted">{{ f.submitter }} · Round {{ f.round_no }}{% if f.match_id %} · Current score {{ f.hg }} – {{ f.ag }}{% endif %}</div>
+          </div>
+          <div class="actions">
+            <button name="decision" value="approve">Approve</button>
+            <button class="secondary" name="decision" value="reject">Reject</button>
+          </div>
+        </form>
+      {% endfor %}
+    </section>
+  {% elif role != 'owner' %}
+    <p class="muted">{% if t.result_mode == 'admin' %}Only admins can enter results.
+    {% elif t.result_mode == 'own' %}Submit scores for your team. Approval locks the result.
+    {% else %}Submit any score or correction. The table updates after admin approval.{% endif %}</p>
+  {% endif %}
+{% endif %}
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
     <span class="muted">
@@ -180,7 +217,7 @@
         <button type="submit">{% if fixtures_total %}Regenerate{% else %}Generate fixtures{% endif %}</button></form>
       {% if fixtures_total %}
       <form method="post" action="{{ url_for('clear_fixtures', tid=t['id']) }}"
-            onsubmit="return confirm('Remove all fixtures? Played results are kept.')">
+            onsubmit="return confirm('Clear fixtures and pending submissions? Played results are kept.')">
           {{ csrf_field() }}
         <button class="secondary" type="submit">Clear</button></form>
       {% endif %}
@@ -200,7 +237,7 @@
         <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
         <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
         <span class="badge completed" style="background:#12301f;color:#9be6b8">Played</span>
-      {% elif role == "owner" and t['status'] == 'ongoing' %}
+      {% elif role == "owner" and t.status == "ongoing" and not f.proposal_id %}
         <form method="post" action="{{ url_for('fixture_result', fid=f['id']) }}" id="fx{{ f['id'] }}">
           {{ csrf_field() }}
           <input type="number" name="home_goals" min="0" max="99" value="0" required aria-label="Home goals">
@@ -218,6 +255,33 @@
         <span class="muted" style="font-size:.8rem">Upcoming</span>
       {% endif %}
     </div>
+    {% if f.proposal_id %}
+      <p class="muted">Pending · {{ f.home_score }} – {{ f.away_score }} submitted by {{ f.submitter }}</p>
+    {% endif %}
+    {% if f.can_submit %}
+      <details class="score-entry">
+        <summary>{{ 'Edit submission' if f.proposal_id else 'Suggest correction' if f.match_id else 'Submit score' }}</summary>
+        <form method="post" action="{{ url_for('fixture_result', fid=f.id) }}">
+          {{ csrf_field() }}
+          <input type="hidden" name="proposal_id" value="{{ f.proposal_id or '' }}">
+          <input type="hidden" name="match_id" value="{{ f.match_id or '' }}">
+          <div class="league-limits">
+            {% for side, name, proposed, score in [('home', f.home_name, f.home_score, f.hg), ('away', f.away_name, f.away_score, f.ag)] %}
+              <label>{{ name }}
+                <input type="number" inputmode="numeric" name="{{ side }}_goals" min="0" max="99" required
+                       value="{{ proposed if f.proposal_id else score if f.match_id else '' }}">
+              </label>
+            {% endfor %}
+          </div>
+          <div class="actions">
+            <label class="fx-scan">Scan screenshot
+              <input type="file" accept="image/*" onchange="EFOOTBALL_SCAN.handle(this)">
+            </label>
+            <button type="submit">Send for approval</button>
+          </div>
+        </form>
+      </details>
+    {% endif %}
     {% endfor %}
   </div>
   {% endfor %}

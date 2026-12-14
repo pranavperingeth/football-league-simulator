@@ -130,6 +130,15 @@ CREATE TABLE IF NOT EXISTS google_accounts (
     user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS result_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fixture_id INTEGER NOT NULL UNIQUE REFERENCES fixtures(id) ON DELETE CASCADE,
+    submitted_by INTEGER NOT NULL REFERENCES users(id),
+    home_score INTEGER NOT NULL,
+    away_score INTEGER NOT NULL,
+    stats_json TEXT
+);
+
 CREATE TABLE IF NOT EXISTS league_memberships (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
@@ -164,7 +173,10 @@ def init_db():
         if "stats_json" not in columns:
             con.execute("ALTER TABLE matches ADD COLUMN stats_json TEXT")
         for table, fields in {
-            "tournaments": {"max_members": "INTEGER", "max_teams": "INTEGER NOT NULL DEFAULT 64"},
+            "tournaments": {
+                "max_members": "INTEGER", "max_teams": "INTEGER NOT NULL DEFAULT 64",
+                "result_mode": "TEXT NOT NULL DEFAULT 'own'",
+            },
             "teams": {"manager_id": "INTEGER REFERENCES users(id)", "removed": "INTEGER NOT NULL DEFAULT 0"},
         }.items():
             columns = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
@@ -937,7 +949,12 @@ def rebuild_schedule(db, tid):
     # pairs that already have a result are not scheduled again
     played = {frozenset((m["home_id"], m["away_id"])) for m in db.execute(
         "SELECT home_id, away_id FROM matches WHERE tournament_id = ?", (tid,)).fetchall()}
-    db.execute("DELETE FROM fixtures WHERE tournament_id = ? AND match_id IS NULL", (tid,))
+    # Keep pending fixtures in place so an approval always refers to the same sides.
+    db.execute("""DELETE FROM fixtures WHERE tournament_id = ? AND match_id IS NULL
+                  AND id NOT IN (SELECT fixture_id FROM result_proposals)""", (tid,))
+    played.update(frozenset(pair) for pair in db.execute(
+        "SELECT home_id, away_id FROM fixtures WHERE tournament_id = ? AND match_id IS NULL", (tid,)
+    ))
     last_round = db.execute(
         "SELECT COALESCE(MAX(round_no), 0) FROM fixtures WHERE tournament_id = ?", (tid,)
     ).fetchone()[0]
@@ -963,7 +980,10 @@ def league_limits():
         raise ValueError("Choose a team limit between 2 and 64.")
     if members and not re.fullmatch(r"[1-9][0-9]{0,5}", members):
         raise ValueError("Choose 2–64 teams and a positive member limit up to 999999.")
-    return int(teams), int(members) if members else None
+    mode = request.form.get("result_mode", "own")
+    if mode not in ("admin", "own", "any"):
+        raise ValueError("Choose a fixture result permission.")
+    return int(teams), int(members) if members else None, mode
 
 
 def register_team(db, league, name):
@@ -1008,7 +1028,7 @@ def update_limits(tid):
     if league["status"] != "ongoing":
         abort(409)
     try:
-        teams, members = league_limits()
+        teams, members, mode = league_limits()
         if teams < db.execute("SELECT COUNT(*) FROM teams WHERE tournament_id = ? AND removed = 0", (tid,)).fetchone()[0]:
             raise ValueError("Remove teams before lowering the team limit.")
         if members and members < db.execute("SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)).fetchone()[0]:
@@ -1016,9 +1036,31 @@ def update_limits(tid):
     except ValueError as error:
         flash(str(error), "error")
     else:
-        db.execute("UPDATE tournaments SET max_teams = ?, max_members = ? WHERE id = ?", (teams, members, tid))
+        db.execute("UPDATE tournaments SET max_teams = ?, max_members = ?, result_mode = ? WHERE id = ?",
+                   (teams, members, mode, tid))
         db.commit()
-        flash("League limits saved.", "ok")
+        flash("League settings saved.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.post("/tournament/<int:tid>/teams/<int:team_id>/assign")
+@league_owner_required
+def assign_manager(tid, team_id):
+    db = get_db()
+    if get_tournament(db, tid, owner=True)["status"] != "ongoing":
+        abort(409)
+    uid = request.form.get("manager", type=int)
+    eligible = db.execute("""SELECT 1 FROM league_memberships WHERE tournament_id = ? AND user_id = ?
+                             AND NOT EXISTS (SELECT 1 FROM teams WHERE tournament_id = ? AND manager_id = ?)""",
+                          (tid, uid, tid, uid)).fetchone()
+    if not eligible:
+        abort(409, "Choose a league member without a team.")
+    changed = db.execute("""UPDATE teams SET manager_id = ? WHERE id = ? AND tournament_id = ?
+                            AND removed = 0 AND manager_id IS NULL""", (uid, team_id, tid)).rowcount
+    if not changed:
+        abort(409, "This team is no longer available.")
+    db.commit()
+    flash("Team manager assigned.", "ok")
     return redirect(url_for("tournament", tid=tid))
 
 
@@ -1039,6 +1081,10 @@ def remove_team(tid, team_id):
     elif team["manager_id"]:
         db.execute("DELETE FROM league_memberships WHERE tournament_id = ? AND user_id = ? AND role = 'member'",
                    (tid, team["manager_id"]))
+    db.execute("""DELETE FROM result_proposals
+                  WHERE fixture_id IN (SELECT id FROM fixtures WHERE tournament_id = ?
+                      AND (home_id = ? OR away_id = ? OR result_proposals.submitted_by = ?))""",
+               (tid, team_id, team_id, team["manager_id"]))
     rebuild_schedule(db, tid)
     db.commit()
     flash("Team removed. Past results still count.", "ok")
@@ -1122,7 +1168,7 @@ def create_tournament():
         error = "Enter a league name up to 80 characters."
     else:
         try:
-            max_teams, max_members = league_limits()
+            max_teams, max_members, mode = league_limits()
             if len(team_names) > max_teams or any(len(n) > 60 for n in team_names):
                 error = "Check your team limit and use names up to 60 characters."
         except ValueError as exc:
@@ -1131,8 +1177,8 @@ def create_tournament():
         return render_template("create.html", known_teams=known_teams, error=error), 400
     db.execute("BEGIN IMMEDIATE")
     cur = db.execute(
-        "INSERT INTO tournaments (name, created_at, max_teams, max_members) VALUES (?, ?, ?, ?)",
-        (name, now_str(), max_teams, max_members),
+        "INSERT INTO tournaments (name, created_at, max_teams, max_members, result_mode) VALUES (?, ?, ?, ?, ?)",
+        (name, now_str(), max_teams, max_members, mode),
     )
     tid = cur.lastrowid
     db.executemany(
@@ -1217,12 +1263,17 @@ def tournament(tid):
     best_defence = min(played, key=lambda r: (r["ga"], r["name"].lower())) if played else None
     fixture_rows = db.execute(
         """SELECT f.*, h.name AS home_name, a.name AS away_name,
+                  h.manager_id AS home_manager, a.manager_id AS away_manager,
+                  h.removed OR a.removed AS inactive,
+                  p.id AS proposal_id, p.home_score, p.away_score, u.name AS submitter,
                   CASE WHEN m.home_id = f.home_id THEN m.home_goals ELSE m.away_goals END AS hg,
                   CASE WHEN m.home_id = f.home_id THEN m.away_goals ELSE m.home_goals END AS ag
            FROM fixtures f
            JOIN teams h ON h.id = f.home_id
            JOIN teams a ON a.id = f.away_id
            LEFT JOIN matches m ON m.id = f.match_id
+           LEFT JOIN result_proposals p ON p.fixture_id = f.id
+           LEFT JOIN users u ON u.id = p.submitted_by
            WHERE f.tournament_id = ? ORDER BY f.round_no, f.id""",
         (tid,),
     ).fetchall()
@@ -1231,6 +1282,7 @@ def tournament(tid):
     rounds = {}
     for f in fixture_rows:
         f = dict(f)
+        f["can_submit"] = can_submit(t, f)
         f["ph"] = None  # home win chance in %, only for upcoming fixtures
         if f["match_id"] is None:
             hk, ak = key_of[f["home_id"]], key_of[f["away_id"]]
@@ -1256,7 +1308,10 @@ def tournament(tid):
         featured = next((m for m in matches if m["id"] == change["match_id"]), None)
     quote = table_quote(change, table, featured) if change else None
     invite = None
+    members = {}
     if t["role"] == "owner":
+        members = dict(db.execute("""SELECT u.id, u.name FROM users u JOIN league_memberships lm
+                                     ON lm.user_id = u.id WHERE lm.tournament_id = ? ORDER BY u.name""", (tid,)))
         invite = db.execute("SELECT code FROM league_invites WHERE tournament_id = ?", (tid,)).fetchone()
     member_count = db.execute(
         "SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)
@@ -1264,9 +1319,10 @@ def tournament(tid):
     return render_template(
         "tournament.html", t=t, featured=featured, quote=quote, change=change, table=table, teams=teams_sorted, matches=matches,
         match_count=match_count, scorers=scorers, best_defence=best_defence,
+        pending=[f for f in fixture_rows if f["proposal_id"]],
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
         fixtures_played=fixtures_played, title_race=title_race, awards=awards,
-        role=t["role"], invite=invite, member_count=member_count, stat_fields=MATCH_STAT_FIELDS,
+        members=members, role=t["role"], invite=invite, member_count=member_count, stat_fields=MATCH_STAT_FIELDS,
     )
 
 
@@ -1315,6 +1371,7 @@ def add_match(tid):
                        ORDER BY round_no LIMIT 1)""",
         (cur.lastrowid, tid, home_id, away_id, away_id, home_id),
     )
+    discard_proposal(db, cur.lastrowid)
     finish_result_change(db, tid, previous, "saved", cur.lastrowid)
     return redirect(url_for("tournament", tid=tid))
 
@@ -1336,34 +1393,110 @@ def generate_fixtures(tid):
     return redirect(url_for("tournament", tid=tid))
 
 
-@app.route("/fixture/<int:fid>/result", methods=["POST"])
-@league_owner_required
+def discard_proposal(db, mid):
+    db.execute("DELETE FROM result_proposals WHERE fixture_id IN (SELECT id FROM fixtures WHERE match_id = ?)",
+               (mid,))
+
+
+def can_submit(league, fixture):
+    if league["status"] != "ongoing" or fixture["inactive"] or league["role"] == "owner":
+        return False
+    if league["result_mode"] == "any":
+        return True
+    return (league["result_mode"] == "own" and fixture["match_id"] is None
+            and g.user["id"] in (fixture["home_manager"], fixture["away_manager"]))
+
+
+def publish_fixture(db, fixture, hg, ag, stats):
+    tid = fixture["tournament_id"]
+    previous = standings_order(db, tid)
+    mid = fixture["match_id"]
+    if mid is None:
+        mid = db.execute(
+            """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at, stats_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (tid, fixture["home_id"], fixture["away_id"], hg, ag, now_str(), stats),
+        ).lastrowid
+        db.execute("UPDATE fixtures SET match_id = ? WHERE id = ?", (mid, fixture["id"]))
+        action = "saved"
+    else:
+        # A manual result may have been entered in reverse fixture order.
+        if db.execute("SELECT home_id FROM matches WHERE id = ?", (mid,)).fetchone()[0] != fixture["home_id"]:
+            hg, ag = ag, hg
+            if stats:
+                stats = json.dumps({key: pair[::-1] for key, pair in json.loads(stats).items()})
+        db.execute("""UPDATE matches SET home_goals = ?, away_goals = ?,
+                      stats_json = COALESCE(?, stats_json) WHERE id = ?""", (hg, ag, stats, mid))
+        action = "corrected"
+    db.execute("DELETE FROM result_proposals WHERE fixture_id = ?", (fixture["id"],))
+    finish_result_change(db, tid, previous, action, mid)
+
+
+@app.post("/fixture/<int:fid>/result")
+@login_required
 def fixture_result(fid):
     db = get_db()
-    f = db.execute("SELECT * FROM fixtures WHERE id = ?", (fid,)).fetchone()
-    if f is None:
+    db.execute("BEGIN IMMEDIATE")
+    f = db.execute(
+        """SELECT f.*, h.manager_id AS home_manager, a.manager_id AS away_manager,
+                  h.removed OR a.removed AS inactive, p.id AS proposal_id
+           FROM fixtures f JOIN teams h ON h.id = f.home_id JOIN teams a ON a.id = f.away_id
+           LEFT JOIN result_proposals p ON p.fixture_id = f.id WHERE f.id = ?""", (fid,)
+    ).fetchone()
+    if not f:
         abort(404)
     tid = f["tournament_id"]
-    t = get_tournament(db, tid, owner=True)
-    if t["status"] != "ongoing":
-        flash("This tournament is finished. Reopen it to add results.", "error")
-    elif f["match_id"] is not None:
-        flash("That fixture already has a result.", "error")
+    league = get_tournament(db, tid)
+    owner = league["role"] == "owner"
+    if not owner and not can_submit(league, f):
+        abort(403)
+    if league["status"] != "ongoing" or (owner and f["match_id"]):
+        abort(409)
+    hg = parse_goals(request.form.get("home_goals"))
+    ag = parse_goals(request.form.get("away_goals"))
+    stats = sanitize_stats(request.form.get("stats_json"))
+    if hg is None or ag is None:
+        flash("Goals must be whole numbers between 0 and 99.", "error")
+    elif (request.form.get("proposal_id", "") != str(f["proposal_id"] or "")
+          or request.form.get("match_id", "") != str(f["match_id"] or "")):
+        flash("The score changed. Check the latest submission and try again.", "error")
+    elif owner:
+        publish_fixture(db, f, hg, ag, stats)
     else:
-        hg = parse_goals(request.form.get("home_goals"))
-        ag = parse_goals(request.form.get("away_goals"))
-        if hg is None or ag is None:
-            flash("Goals must be whole numbers between 0 and 99.", "error")
-        else:
-            stats_json = sanitize_stats(request.form.get("stats_json"))
-            previous = standings_order(db, tid)
-            cur = db.execute(
-                """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at, stats_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (tid, f["home_id"], f["away_id"], hg, ag, now_str(), stats_json),
-            )
-            db.execute("UPDATE fixtures SET match_id = ? WHERE id = ?", (cur.lastrowid, fid))
-            finish_result_change(db, tid, previous, "saved", cur.lastrowid)
+        # Each edit gets a new ID so stale approval forms cannot accept a different score.
+        if f["proposal_id"]:
+            if stats is None:
+                stats = db.execute("SELECT stats_json FROM result_proposals WHERE id = ?",
+                                   (f["proposal_id"],)).fetchone()[0]
+            db.execute("DELETE FROM result_proposals WHERE fixture_id = ?", (fid,))
+        db.execute("""INSERT INTO result_proposals (fixture_id, submitted_by, home_score, away_score, stats_json)
+                      VALUES (?, ?, ?, ?, ?)""", (fid, g.user["id"], hg, ag, stats))
+        db.commit()
+        flash("Score submitted for admin approval.", "ok")
+    return redirect(url_for("tournament", tid=tid, _anchor="fixtures"))
+
+
+@app.post("/proposal/<int:pid>/review")
+@league_owner_required
+def review_result(pid):
+    db = get_db()
+    f = db.execute("""SELECT f.*, p.home_score, p.away_score, p.stats_json
+                      FROM fixtures f JOIN result_proposals p ON p.fixture_id = f.id
+                      WHERE p.id = ?""", (pid,)).fetchone()
+    if not f:
+        abort(409, "This submission changed. Refresh the league before reviewing it.")
+    tid = f["tournament_id"]
+    if get_tournament(db, tid, owner=True)["status"] != "ongoing":
+        abort(409)
+    decision = request.form.get("decision")
+    if decision == "approve":
+        publish_fixture(db, f, f["home_score"], f["away_score"], f["stats_json"])
+    elif decision == "reject":
+        db.execute("DELETE FROM result_proposals WHERE id = ?", (pid,))
+        db.commit()
+        flash("Submission rejected.", "ok")
+    else:
+        abort(400)
     return redirect(url_for("tournament", tid=tid))
 
 
@@ -1390,6 +1523,7 @@ def delete_match(mid):
         flash("Reopen the tournament before deleting results.", "error")
     else:
         previous = standings_order(db, t["id"])
+        discard_proposal(db, mid)
         db.execute("DELETE FROM matches WHERE id = ?", (mid,))
         rebuild_schedule(db, t["id"])
         finish_result_change(db, t["id"], previous, "deleted")
@@ -1422,6 +1556,7 @@ def edit_match(mid):
         "UPDATE matches SET home_goals = ?, away_goals = ?, stats_json = ? WHERE id = ?",
         (hg, ag, stats_json, mid),
     )
+    discard_proposal(db, mid)
     finish_result_change(db, t["id"], previous, "corrected", mid)
     return redirect(url_for("tournament", tid=t["id"]))
 
@@ -1433,6 +1568,10 @@ def finish_tournament(tid):
     t = get_tournament(db, tid, owner=True)
     table, match_count = compute_table(db, tid)
     if t["status"] != "ongoing":
+        return redirect(url_for("tournament", tid=tid))
+    if db.execute("""SELECT 1 FROM result_proposals p JOIN fixtures f ON f.id = p.fixture_id
+                     WHERE f.tournament_id = ?""", (tid,)).fetchone():
+        flash("Review pending scores before finishing the league.", "error")
         return redirect(url_for("tournament", tid=tid))
     if not table or match_count == 0:
         flash("Play at least one match before finishing the tournament.", "error")
@@ -1634,11 +1773,13 @@ init_db()
 @app.errorhandler(400)
 @app.errorhandler(403)
 @app.errorhandler(404)
+@app.errorhandler(409)
 @app.errorhandler(413)
 def error_page(error):
     messages = {
         400: "Open the page again and retry.",
-        403: "Only the league owner can make this change.",
+        403: "Your league permissions do not allow this change.",
+        409: error.description,
         404: "This page is unavailable to your account.",
         413: "The submitted form is too large.",
     }

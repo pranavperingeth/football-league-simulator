@@ -11,3 +11,13 @@
   </div>
 </div>
 <small class="muted">Members include the owner and spectators. Leave the member limit blank for unlimited access.</small>
+{% set mode = t.result_mode if t else request.form.get('result_mode', 'own') %}
+<div>
+  <label for="result_mode">Who can submit fixture scores?</label>
+  <select id="result_mode" name="result_mode" aria-describedby="result-help">
+    <option value="admin" {% if mode == 'admin' %}selected{% endif %}>Admins only</option>
+    <option value="own" {% if mode == 'own' %}selected{% endif %}>Members · own fixtures until approval</option>
+    <option value="any" {% if mode == 'any' %}selected{% endif %}>Members · any fixture, even after approval</option>
+  </select>
+  <small id="result-help" class="muted">Admins save directly. Member scores and corrections need approval before the table changes.</small>
+</div>

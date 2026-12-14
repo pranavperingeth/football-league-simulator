@@ -314,3 +314,10 @@ tr.first .pos, .pts { color: var(--accent); font-weight: 900; }
 .roster .stack { margin-top: 16px; }
 .roster-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 10px; border-top: 1px solid var(--line); }
 .roster-row strong { overflow-wrap: anywhere; }
+.review-list { margin-bottom: 16px; }
+.review-list .roster-row { flex-wrap: wrap; overflow-wrap: anywhere; }
+.review-list .actions { margin: 0; }
+.score-entry { padding-block: 10px; overflow-wrap: anywhere; }
+.score-entry summary { cursor: pointer; color: #0f5b3a; font-weight: 800; }
+.score-entry form { padding-block: 12px; }
+.score-entry .fx-scan { font-size: 1rem; text-decoration: underline; }
