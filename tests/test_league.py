@@ -169,3 +169,13 @@ class LeagueTest(unittest.TestCase):
             self.assertEqual(app.compute_table(app.get_db(), 1, league_only=True)[0], table)
         self.post(1, path + '/finish')
         self.assertEqual(self.db.execute('SELECT winner_name FROM tournaments').fetchone()[0], table[2]['name'])
+
+    def test_qualifiers_only_for_playoffs(self):
+        page = self.owner_page('/tournament/new')
+        self.assertIn(b'id="qualifier-settings" hidden', page)
+        self.assertIn(b'name="qualifiers" disabled', page)
+        for mode in ('league', 'cup'):
+            self.post(1, '/tournament/new', name='Two', format=mode, qualifiers=99, max_teams=2)
+        self.post(1, '/tournament/new', 400, name='Playoffs', format='playoff', qualifiers=3, max_teams=2)
+        self.assertEqual(self.db.execute('SELECT format FROM tournaments ORDER BY id').fetchall(),
+                         [('league',), ('cup',)])

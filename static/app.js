@@ -31,10 +31,15 @@ if (formatSelect) {
   function showFormatSettings() {
     const playoffs = formatSelect.value === 'playoff';
     document.getElementById('qualifier-settings').hidden = !playoffs;
-    document.getElementById('qualifiers').disabled = !playoffs;
+    const qualifiers = document.getElementById('qualifiers');
+    qualifiers.disabled = !playoffs;
+    qualifiers.required = playoffs;
+    qualifiers.max = document.getElementById('max_teams').value || '64';
     document.getElementById('draw-note').hidden = formatSelect.value === 'league';
   }
   formatSelect.addEventListener('change', showFormatSettings);
+  document.getElementById('max_teams').addEventListener('input', showFormatSettings);
+  window.addEventListener('pageshow', showFormatSettings);
   showFormatSettings();
 }
 
