@@ -6,12 +6,12 @@
   <section class="auth-panel">
     <h1>{{ 'Create account' if register else 'Sign in' }}</h1>
     {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
-    {% if google_enabled %}
+    {# {% if google_enabled %}
       <a class="google-sign-in" href="{{ url_for('google_start') }}">
         <img src="https://developers.google.com/static/identity/gsi/web/images/standard-button-white.png" alt="Sign in with Google" referrerpolicy="no-referrer">
       </a>
       <div class="auth-divider">or use email</div>
-    {% endif %}
+    {% endif %} #}
     <form method="post" class="stack">
       {{ csrf_field() }}
       {% if register %}

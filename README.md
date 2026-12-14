@@ -17,7 +17,7 @@ python -m pip install -r requirements.txt
 python app.py
 ```
 
-Open `http://127.0.0.1:8080` and create an account. Accounts can use email and password or Google sign-in when Google is configured. The app does not send email verification or password-reset messages.
+Open `http://127.0.0.1:8080` and create an account. Sign in with email and password. The app does not send email verification or password-reset messages.
 
 | Variable | Purpose |
 | --- | --- |
@@ -27,25 +27,15 @@ Open `http://127.0.0.1:8080` and create an account. Accounts can use email and p
 | `EFOOTBALL_PYTHONANYWHERE` | Set to `1` only behind the PythonAnywhere load balancer, which sets the [client IP header](https://help.pythonanywhere.com/pages/WebAppClientIPAddresses/). |
 | `PORT` | Local development port. Defaults to `8080`. |
 
-## Enable Google sign-in
+## Activate a passwordless account
 
-Create a **Web application** OAuth client in [Google Cloud](https://console.cloud.google.com/auth/clients) and configure its consent screen. Add the exact callback URL under **Authorized redirect URIs**. For PythonAnywhere, use `https://YOUR_USERNAME.pythonanywhere.com/auth/google/callback` with your actual host. For local development on the default port, use `http://127.0.0.1:8080/auth/google/callback` and open the site at that same host and port.
-
-Set these environment variables before importing or running the app. On PythonAnywhere, add them to the WSGI file above `from app import app as application` and reload.
-
-| Variable | Purpose |
-| --- | --- |
-| `GOOGLE_CLIENT_ID` | OAuth client ID from Google Cloud. |
-| `GOOGLE_CLIENT_SECRET` | OAuth client secret. Keep it in your private configuration. |
-| `GOOGLE_REDIRECT_URI` | Exact callback URL registered in Google Cloud. |
-
-If the consent screen is in Testing, add the Google accounts you intend to use as test users. Existing password users can sign in and choose **Connect Google** from the account menu to link the same verified email address and keep their leagues. [Google OpenID Connect documentation](https://developers.google.com/identity/openid-connect/openid-connect)
+From the server console, run `python -m flask --app app set-password owner@example.com` using the assigned email and the same database as the site. The prompt hides the password. This works once per passwordless account and creates any missing owner invite codes. Google sign-in is commented out.
 
 ## Bring your existing leagues across
 
 Keep a backup of your existing SQLite file. Start the updated app against the same database. The app adds the account tables automatically and keeps the existing leagues, teams, fixtures, and scores. Imported leagues stay private until you assign each one to a registered account.
 
-After the intended owner registers and you confirm their account, run the following from the project directory using the same database path as the web app. Change the example email to the owner's account email. League 1 is BIGD in the bundled database.
+After the intended owner registers and you confirm their account, run the following from the project directory using the same database path as the web app. Change the example email to the owner's account email. The live database stays outside Git.
 
 ```bash
 sqlite3 /absolute/path/to/efootball.db 'SELECT id, name FROM tournaments;'
@@ -53,8 +43,6 @@ EFOOTBALL_DB=/absolute/path/to/efootball.db python -m flask --app app assign-lea
 ```
 
 The assigned league appears on the owner's dashboard with a new join code.
-
-To reserve an imported league for a Gmail account before its owner signs in, add `--google-only` to the assignment command. This creates an account that activates only after Google verifies the assigned email. The invitation code is created on first Google sign-in. The bundled database already reserves BIGD. If deploying from a separate copy of the database that predates the assignment, repeat the reservation on that copy.
 
 ## Deploy on PythonAnywhere
 

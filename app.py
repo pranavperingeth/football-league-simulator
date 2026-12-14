@@ -10,7 +10,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from functools import wraps
 from time import time
-from urllib.parse import urlsplit
+# from urllib.parse import urlsplit
 
 import click
 
@@ -40,38 +40,38 @@ EMAIL_PATTERN = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(32))
 
-google_client_id = os.environ.get("GOOGLE_CLIENT_ID")
-google_client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
-google_redirect_uri = os.environ.get("GOOGLE_REDIRECT_URI")
-google_client = None
-google_errors = ()
-if any((google_client_id, google_client_secret, google_redirect_uri)):
-    if not all((google_client_id, google_client_secret, google_redirect_uri)):
-        raise RuntimeError("Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI together.")
-    redirect_uri = urlsplit(google_redirect_uri)
-    https = redirect_uri.scheme == "https"
-    local_http = redirect_uri.scheme == "http" and redirect_uri.hostname in {"localhost", "127.0.0.1"}
-    if not (
-        (https or (local_http and not secure_cookies))
-        and redirect_uri.hostname
-        and redirect_uri.path == "/auth/google/callback"
-        and not (redirect_uri.username or redirect_uri.password or redirect_uri.query or redirect_uri.fragment)
-    ):
-        raise RuntimeError("Use the app's full /auth/google/callback URL, with HTTPS outside local development.")
+# google_client_id = os.environ.get("GOOGLE_CLIENT_ID")
+# google_client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
+# google_redirect_uri = os.environ.get("GOOGLE_REDIRECT_URI")
+# google_client = None
+# google_errors = ()
+# if any((google_client_id, google_client_secret, google_redirect_uri)):
+#     if not all((google_client_id, google_client_secret, google_redirect_uri)):
+#         raise RuntimeError("Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI together.")
+#     redirect_uri = urlsplit(google_redirect_uri)
+#     https = redirect_uri.scheme == "https"
+#     local_http = redirect_uri.scheme == "http" and redirect_uri.hostname in {"localhost", "127.0.0.1"}
+#     if not (
+#         (https or (local_http and not secure_cookies))
+#         and redirect_uri.hostname
+#         and redirect_uri.path == "/auth/google/callback"
+#         and not (redirect_uri.username or redirect_uri.password or redirect_uri.query or redirect_uri.fragment)
+#     ):
+#         raise RuntimeError("Use the app's full /auth/google/callback URL, with HTTPS outside local development.")
 
-    from authlib.common.errors import AuthlibBaseError
-    from authlib.integrations.flask_client import OAuth
-    from joserfc.errors import JoseError
-    from requests import RequestException
+#     from authlib.common.errors import AuthlibBaseError
+#     from authlib.integrations.flask_client import OAuth
+#     from joserfc.errors import JoseError
+#     from requests import RequestException
 
-    google_errors = (AuthlibBaseError, JoseError, RequestException)
-    google_client = OAuth(app).register(
-        "google",
-        client_id=google_client_id,
-        client_secret=google_client_secret,
-        server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-        client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256", "default_timeout": 10},
-    )
+#     google_errors = (AuthlibBaseError, JoseError, RequestException)
+#     google_client = OAuth(app).register(
+#         "google",
+#         client_id=google_client_id,
+#         client_secret=google_client_secret,
+#         server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+#         client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256", "default_timeout": 10},
+#     )
 
 
 # ----------------------------------------------------------------------------
@@ -125,10 +125,10 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS google_accounts (
-    subject TEXT PRIMARY KEY NOT NULL,
-    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
-);
+-- CREATE TABLE IF NOT EXISTS google_accounts (
+--     subject TEXT PRIMARY KEY NOT NULL,
+--     user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
+-- );
 
 CREATE TABLE IF NOT EXISTS league_memberships (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -200,9 +200,9 @@ def load_session():
     g.user = None
     if user_id is not None:
         g.user = get_db().execute(
-            """SELECT id, name, email,
-                      EXISTS(SELECT 1 FROM google_accounts WHERE user_id = users.id) AS google_connected
-               FROM users WHERE id = ?""",
+            # Google account menu also needs EXISTS(SELECT 1 FROM google_accounts
+            # WHERE user_id = users.id) AS google_connected in the projection.
+            "SELECT id, name, email FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
     if request.method == "POST":
@@ -224,7 +224,8 @@ def response_headers(response):
 
 @app.context_processor
 def inject_globals():
-    return {"csrf_token": csrf_token, "google_enabled": google_client is not None}
+    # return {"csrf_token": csrf_token, "google_enabled": google_client is not None}
+    return {"csrf_token": csrf_token}
 
 
 def login_required(view):
@@ -685,114 +686,114 @@ def register():
     return render_template("auth.html", register=True, name=name, email=email)
 
 
-@app.route("/auth/google", methods=["GET", "POST"])
-def google_start():
-    if google_client is None:
-        abort(404)
-    if request.method == "POST":
-        if g.user is None:
-            return redirect(url_for("login"))
-        if g.user["google_connected"]:
-            return redirect(url_for("index"))
-        session["google_link_user"] = g.user["id"]
-    elif g.user is not None:
-        return redirect(url_for("index"))
+# @app.route("/auth/google", methods=["GET", "POST"])
+# def google_start():
+#     if google_client is None:
+#         abort(404)
+#     if request.method == "POST":
+#         if g.user is None:
+#             return redirect(url_for("login"))
+#         if g.user["google_connected"]:
+#             return redirect(url_for("index"))
+#         session["google_link_user"] = g.user["id"]
+#     elif g.user is not None:
+#         return redirect(url_for("index"))
 
-    try:
-        return google_client.authorize_redirect(google_redirect_uri, prompt="select_account")
-    except google_errors:
-        session.pop("google_link_user", None)
-        flash("Google sign-in is temporarily unavailable. Try again shortly.", "error")
-        return redirect(url_for("index" if g.user else "login"))
-
-
-@app.get("/auth/google/callback")
-def google_callback():
-    if google_client is None:
-        abort(404)
-    link_user = session.pop("google_link_user", None)
-    current_user = g.user["id"] if g.user else None
-    return_page = "index" if g.user else "login"
-    if link_user != current_user:
-        flash("The Google sign-in session expired. Start again.", "error")
-        return redirect(url_for(return_page))
-
-    try:
-        # Authlib exchanges the code and verifies state, nonce and the signed ID token.
-        identity = google_client.authorize_access_token().get("userinfo") or {}
-    except google_errors:
-        flash("Google sign-in could not be completed. Try again.", "error")
-        return redirect(url_for(return_page))
-
-    subject = identity.get("sub")
-    email = str(identity.get("email") or "").strip().lower()
-    if not (
-        isinstance(subject, str) and 1 <= len(subject) <= 255
-        and identity.get("email_verified") is True
-        and len(email) <= 254 and EMAIL_PATTERN.fullmatch(email)
-    ):
-        flash("Choose a Google account with a verified email address.", "error")
-        return redirect(url_for(return_page))
-
-    name = " ".join(str(identity.get("name") or "").split())[:50] or email.split("@", 1)[0][:50]
-    user_id, error = connect_google_account(subject, email, name, link_user)
-    if error:
-        flash(error, "error")
-        return redirect(url_for(return_page))
-    response = sign_in(user_id)
-    if link_user is not None:
-        flash("Google is connected to your account.", "ok")
-    return response
+#     try:
+#         return google_client.authorize_redirect(google_redirect_uri, prompt="select_account")
+#     except google_errors:
+#         session.pop("google_link_user", None)
+#         flash("Google sign-in is temporarily unavailable. Try again shortly.", "error")
+#         return redirect(url_for("index" if g.user else "login"))
 
 
-def connect_google_account(subject, email, name, link_user):
-    db = get_db()
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        linked = db.execute(
-            "SELECT user_id FROM google_accounts WHERE subject = ?", (subject,)
-        ).fetchone()
-        if linked:
-            if link_user is None or link_user == linked["user_id"]:
-                return linked["user_id"], None
-            return None, "This Google account is already connected to another Matchday account."
+# @app.get("/auth/google/callback")
+# def google_callback():
+#     if google_client is None:
+#         abort(404)
+#     link_user = session.pop("google_link_user", None)
+#     current_user = g.user["id"] if g.user else None
+#     return_page = "index" if g.user else "login"
+#     if link_user != current_user:
+#         flash("The Google sign-in session expired. Start again.", "error")
+#         return redirect(url_for(return_page))
 
-        account = db.execute(
-            """SELECT id, password_hash,
-                      EXISTS(SELECT 1 FROM google_accounts WHERE user_id = users.id) AS google_connected
-               FROM users WHERE email = ?""",
-            (email,),
-        ).fetchone()
-        if link_user is not None:
-            if account is None or account["id"] != link_user:
-                return None, "Choose the Google account with the same email address as your Matchday account."
-            if account["google_connected"]:
-                return None, "This Matchday account already has a connected Google account."
-        elif account is not None:
-            if account["google_connected"]:
-                return None, "This email is connected to a different Google account."
-            if account["password_hash"]:
-                return None, "Sign in with your password, then choose Connect Google from the account menu."
+#     try:
+#         # Authlib exchanges the code and verifies state, nonce and the signed ID token.
+#         identity = google_client.authorize_access_token().get("userinfo") or {}
+#     except google_errors:
+#         flash("Google sign-in could not be completed. Try again.", "error")
+#         return redirect(url_for(return_page))
 
-        if account is None:
-            user_id = db.execute(
-                "INSERT INTO users (name, email, password_hash) VALUES (?, ?, '')",
-                (name, email),
-            ).lastrowid
-        else:
-            user_id = account["id"]
-            if not account["password_hash"]:
-                db.execute("UPDATE users SET name = ? WHERE id = ?", (name, user_id))
-                for league in db.execute(
-                    """SELECT lm.tournament_id FROM league_memberships lm
-                       LEFT JOIN league_invites li ON li.tournament_id = lm.tournament_id
-                       WHERE lm.user_id = ? AND lm.role = 'owner' AND li.tournament_id IS NULL""",
-                    (user_id,),
-                ).fetchall():
-                    new_invite(db, league["tournament_id"])
+#     subject = identity.get("sub")
+#     email = str(identity.get("email") or "").strip().lower()
+#     if not (
+#         isinstance(subject, str) and 1 <= len(subject) <= 255
+#         and identity.get("email_verified") is True
+#         and len(email) <= 254 and EMAIL_PATTERN.fullmatch(email)
+#     ):
+#         flash("Choose a Google account with a verified email address.", "error")
+#         return redirect(url_for(return_page))
 
-        db.execute("INSERT INTO google_accounts (subject, user_id) VALUES (?, ?)", (subject, user_id))
-    return user_id, None
+#     name = " ".join(str(identity.get("name") or "").split())[:50] or email.split("@", 1)[0][:50]
+#     user_id, error = connect_google_account(subject, email, name, link_user)
+#     if error:
+#         flash(error, "error")
+#         return redirect(url_for(return_page))
+#     response = sign_in(user_id)
+#     if link_user is not None:
+#         flash("Google is connected to your account.", "ok")
+#     return response
+
+
+# def connect_google_account(subject, email, name, link_user):
+#     db = get_db()
+#     with db:
+#         db.execute("BEGIN IMMEDIATE")
+#         linked = db.execute(
+#             "SELECT user_id FROM google_accounts WHERE subject = ?", (subject,)
+#         ).fetchone()
+#         if linked:
+#             if link_user is None or link_user == linked["user_id"]:
+#                 return linked["user_id"], None
+#             return None, "This Google account is already connected to another Matchday account."
+
+#         account = db.execute(
+#             """SELECT id, password_hash,
+#                       EXISTS(SELECT 1 FROM google_accounts WHERE user_id = users.id) AS google_connected
+#                FROM users WHERE email = ?""",
+#             (email,),
+#         ).fetchone()
+#         if link_user is not None:
+#             if account is None or account["id"] != link_user:
+#                 return None, "Choose the Google account with the same email address as your Matchday account."
+#             if account["google_connected"]:
+#                 return None, "This Matchday account already has a connected Google account."
+#         elif account is not None:
+#             if account["google_connected"]:
+#                 return None, "This email is connected to a different Google account."
+#             if account["password_hash"]:
+#                 return None, "Sign in with your password, then choose Connect Google from the account menu."
+
+#         if account is None:
+#             user_id = db.execute(
+#                 "INSERT INTO users (name, email, password_hash) VALUES (?, ?, '')",
+#                 (name, email),
+#             ).lastrowid
+#         else:
+#             user_id = account["id"]
+#             if not account["password_hash"]:
+#                 db.execute("UPDATE users SET name = ? WHERE id = ?", (name, user_id))
+#                 for league in db.execute(
+#                     """SELECT lm.tournament_id FROM league_memberships lm
+#                        LEFT JOIN league_invites li ON li.tournament_id = lm.tournament_id
+#                        WHERE lm.user_id = ? AND lm.role = 'owner' AND li.tournament_id IS NULL""",
+#                     (user_id,),
+#                 ).fetchall():
+#                     new_invite(db, league["tournament_id"])
+
+#         db.execute("INSERT INTO google_accounts (subject, user_id) VALUES (?, ?)", (subject, user_id))
+#     return user_id, None
 
 
 @app.post("/logout")
@@ -805,55 +806,99 @@ def logout():
 @app.cli.command("assign-league")
 @click.argument("league_id", type=int)
 @click.argument("email")
-@click.option("--google-only", is_flag=True, help="Reserve an account that activates through Google sign-in.")
-def assign_league(league_id, email, google_only):
-    """Assign an imported league to its owner."""
-    email = email.strip().lower()
-    if google_only and (not EMAIL_PATTERN.fullmatch(email) or not email.endswith("@gmail.com") or len(email) > 254):
-        raise click.ClickException("A verified Gmail address is required for a Google-only reservation.")
+# @click.option("--google-only", is_flag=True, help="Reserve an account that activates through Google sign-in.")
+# def assign_league(league_id, email, google_only):
+#     """Assign an imported league to its owner."""
+#     email = email.strip().lower()
+#     if google_only and (not EMAIL_PATTERN.fullmatch(email) or not email.endswith("@gmail.com") or len(email) > 254):
+#         raise click.ClickException("A verified Gmail address is required for a Google-only reservation.")
 
+#     db = get_db()
+#     with db:
+#         db.execute("BEGIN IMMEDIATE")
+#         league = db.execute("SELECT name FROM tournaments WHERE id = ?", (league_id,)).fetchone()
+#         if not league:
+#             raise click.ClickException("League does not exist.")
+
+#         membership = db.execute(
+#             """SELECT lm.role, u.email, u.password_hash
+#                FROM league_memberships lm JOIN users u ON u.id = lm.user_id
+#                WHERE lm.tournament_id = ? ORDER BY lm.role = 'owner' DESC LIMIT 1""",
+#             (league_id,),
+#         ).fetchone()
+#         if membership:
+#             if (membership["role"] == "owner" and membership["email"] == email
+#                     and (not google_only or not membership["password_hash"])):
+#                 click.echo(f"{league['name']} is already assigned to {email}.")
+#                 return
+#             raise click.ClickException("This league has already been assigned.")
+
+#         account = db.execute(
+#             "SELECT id, password_hash FROM users WHERE email = ?", (email,)
+#         ).fetchone()
+#         if not account and not google_only:
+#             raise click.ClickException("No registered account has that email.")
+#         if account and google_only and account["password_hash"]:
+#             raise click.ClickException("That email belongs to a password account. Verify the account before assigning the league.")
+
+#         if account is None:
+#             user_id = db.execute(
+#                 "INSERT INTO users (name, email, password_hash) VALUES (?, ?, '')",
+#                 (email.split("@", 1)[0][:50], email),
+#             ).lastrowid
+#         else:
+#             user_id = account["id"]
+#         db.execute(
+#             "INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'owner')",
+#             (user_id, league_id),
+#         )
+#         if not google_only or db.execute("SELECT 1 FROM google_accounts WHERE user_id = ?", (user_id,)).fetchone():
+#             new_invite(db, league_id)
+#     click.echo(f"Assigned {league['name']} to {email}.")
+
+
+def assign_league(league_id, email):
+    """Assign an imported league to a registered account."""
     db = get_db()
     with db:
         db.execute("BEGIN IMMEDIATE")
+        user = db.execute("SELECT id FROM users WHERE email = ?", (email.strip().lower(),)).fetchone()
         league = db.execute("SELECT name FROM tournaments WHERE id = ?", (league_id,)).fetchone()
-        if not league:
-            raise click.ClickException("League does not exist.")
-
-        membership = db.execute(
-            """SELECT lm.role, u.email, u.password_hash
-               FROM league_memberships lm JOIN users u ON u.id = lm.user_id
-               WHERE lm.tournament_id = ? ORDER BY lm.role = 'owner' DESC LIMIT 1""",
-            (league_id,),
-        ).fetchone()
-        if membership:
-            if (membership["role"] == "owner" and membership["email"] == email
-                    and (not google_only or not membership["password_hash"])):
-                click.echo(f"{league['name']} is already assigned to {email}.")
-                return
-            raise click.ClickException("This league has already been assigned.")
-
-        account = db.execute(
-            "SELECT id, password_hash FROM users WHERE email = ?", (email,)
-        ).fetchone()
-        if not account and not google_only:
-            raise click.ClickException("No registered account has that email.")
-        if account and google_only and account["password_hash"]:
-            raise click.ClickException("That email belongs to a password account. Verify the account before assigning the league.")
-
-        if account is None:
-            user_id = db.execute(
-                "INSERT INTO users (name, email, password_hash) VALUES (?, ?, '')",
-                (email.split("@", 1)[0][:50], email),
-            ).lastrowid
-        else:
-            user_id = account["id"]
-        db.execute(
-            "INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'owner')",
-            (user_id, league_id),
-        )
-        if not google_only or db.execute("SELECT 1 FROM google_accounts WHERE user_id = ?", (user_id,)).fetchone():
-            new_invite(db, league_id)
+        if not user or not league:
+            raise click.ClickException("League and account must both exist.")
+        if db.execute("SELECT 1 FROM league_memberships WHERE tournament_id = ?", (league_id,)).fetchone():
+            raise click.ClickException("League already assigned.")
+        db.execute("INSERT INTO league_memberships VALUES (?, ?, 'owner')", (user["id"], league_id))
+        new_invite(db, league_id)
     click.echo(f"Assigned {league['name']} to {email}.")
+
+
+@app.cli.command("set-password")
+@click.argument("email")
+@click.password_option(confirmation_prompt=True)
+def set_password(email, password):
+    """Activate an existing passwordless account from the server console."""
+    if not 12 <= len(password) <= 128:
+        raise click.ClickException("Use 12 to 128 characters.")
+    db = get_db()
+    password_hash = generate_password_hash(password)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        user = db.execute(
+            "SELECT id FROM users WHERE email = ? AND password_hash = ''", (email.strip().lower(),)
+        ).fetchone()
+        if not user:
+            raise click.ClickException("No passwordless account found for this email.")
+        db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user["id"]))
+        leagues = db.execute(
+            """SELECT lm.tournament_id FROM league_memberships lm
+               LEFT JOIN league_invites li ON li.tournament_id = lm.tournament_id
+               WHERE lm.user_id = ? AND lm.role = 'owner' AND li.code IS NULL""",
+            (user["id"],),
+        ).fetchall()
+        for league in leagues:
+            new_invite(db, league["tournament_id"])
+    click.echo("Password set. You can now sign in.")
 
 
 # ----------------------------------------------------------------------------
