@@ -1,39 +1,94 @@
-(function(){
-  var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
-  window.launchConfetti = function(){
-    if (reduce) return;
-    var c = document.createElement('canvas');
-    c.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:9999';
-    document.body.appendChild(c);
-    c.width = innerWidth; c.height = innerHeight;
-    var ctx = c.getContext('2d');
-    var colors = ['#f5c542','#2ecc71','#4c8dff','#e5534b','#ffffff'];
-    var ps = [];
-    for (var i = 0; i < 170; i++) ps.push({
-      x: Math.random() * c.width, y: -20 - Math.random() * c.height * 0.5,
-      w: 6 + Math.random() * 6, h: 8 + Math.random() * 8,
-      vx: -2 + Math.random() * 4, vy: 2 + Math.random() * 4,
-      r: Math.random() * 6, vr: -0.2 + Math.random() * 0.4, c: colors[i % colors.length]});
-    var t0 = performance.now();
-    (function frame(t){
-      ctx.clearRect(0, 0, c.width, c.height);
-      ps.forEach(function(p){
-        p.x += p.vx; p.y += p.vy; p.vy += 0.04; p.r += p.vr;
-        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.r);
-        ctx.fillStyle = p.c; ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h); ctx.restore();
-      });
-      if (t - t0 < 4500) requestAnimationFrame(frame); else c.remove();
-    })(t0);
-  };
-  var flag = document.querySelector('[data-party]');
-  if (flag) {
-    var key = 'party-' + flag.getAttribute('data-party');
-    var force = location.search.indexOf('party=1') !== -1;
-    var seen = false;
-    try { seen = sessionStorage.getItem(key); } catch (e) {}
-    if (force || !seen) {
-      try { sessionStorage.setItem(key, '1'); } catch (e) {}
-      setTimeout(launchConfetti, 300);
+(() => {
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const board = document.querySelector('.board');
+  const champion = document.querySelector('[data-party]');
+  const stickers = document.querySelectorAll('.award, .league-card');
+  let currentShow;
+
+  function stopShow() {
+    currentShow?.remove();
+    currentShow = null;
+  }
+
+  function celebrate(target, title, trophy) {
+    if (reduced.matches || !target) return;
+    stopShow();
+    const show = document.createElement('div');
+    currentShow = show;
+    show.className = 'celebration';
+    show.setAttribute('aria-hidden', 'true');
+    const banner = document.createElement('span');
+    banner.className = 'roar';
+    banner.textContent = title;
+    show.append(banner);
+
+    // Two cannons fire in opposite arcs. Keep the particles inside the stage.
+    const count = target.clientWidth < 500 ? 16 : 32;
+    const palette = ['#c4f4d7', '#93bcff', '#fff', '#a79afd'];
+    for (let i = 0; i < count; i++) {
+      const piece = document.createElement('i');
+      const direction = i % 2 ? -1 : 1;
+      piece.style.left = direction === 1 ? '8%' : '92%';
+      piece.style.setProperty('--travel', direction * (8 + Math.random() * 60) + 'cqw');
+      piece.style.setProperty('--height', -(48 + Math.random() * 60) + 'cqh');
+      piece.style.setProperty('--turn', direction * (130 + Math.random() * 400) + 'deg');
+      piece.style.animationDelay = (Math.random() * 180 + 160) + 'ms';
+      if (i % 4 < 2) {
+        piece.className = 'flying-sticker';
+        piece.textContent = i % 8 < 2 ? (trophy ? '🏆' : '⚽') : '★';
+      } else {
+        piece.style.background = palette[Math.floor(i / 2) % palette.length];
+      }
+      show.append(piece);
     }
+    target.append(show);
+    window.setTimeout(() => {
+      if (show === currentShow) stopShow();
+    }, 1800);
+  }
+
+  function replayScore() {
+    const goals = Number(board.querySelector('.scoreline')?.dataset.goals);
+    const title = goals === 0 ? 'CLEAN SHEETS!' : goals >= 6 ? 'GOAL FEST!' : 'GOOOAL!';
+    celebrate(board, title, false);
+  }
+
+  function configureReplay() {
+    document.querySelectorAll('.replay').forEach(button => {
+      button.hidden = reduced.matches;
+    });
+    if (reduced.matches) {
+      stopShow();
+      stickers.forEach(card => card.classList.remove('dealt'));
+    }
+  }
+
+  configureReplay();
+  reduced.addEventListener('change', configureReplay);
+  board?.querySelector('.replay')?.addEventListener('click', replayScore);
+  if (board?.matches('.updated') && board.querySelector('.replay')) replayScore();
+
+  if (champion) {
+    const party = () => celebrate(champion, 'CHAMPIONS!', true);
+    champion.querySelector('.replay').addEventListener('click', party);
+    const key = 'party-' + champion.dataset.party;
+    try {
+      if (new URLSearchParams(location.search).has('party') || !sessionStorage.getItem(key)) party();
+      sessionStorage.setItem(key, '1');
+    } catch {
+      party();
+    }
+  }
+
+  if (stickers.length && !reduced.matches && 'IntersectionObserver' in window) {
+    const observer = new IntersectionObserver(entries => {
+      entries.forEach(({target, isIntersecting}, index) => {
+        if (!isIntersecting) return;
+        target.style.setProperty('--deal-delay', Math.min(index, 4) * 65 + 'ms');
+        target.classList.add('dealt');
+        observer.unobserve(target);
+      });
+    });
+    stickers.forEach(card => observer.observe(card));
   }
 })();

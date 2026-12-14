@@ -1,7 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ t['name'] }}{% endblock %}
  {% block scripts %}
-  {% if t['status'] == 'completed' %}<script src="{{ url_for('static', filename='celebrate.js') }}" defer></script>{% endif %}
   {% if role == 'owner' and t['status'] == 'ongoing' %}<script src="{{ url_for('static', filename='scanner.js') }}" defer></script>{% endif %}
 {% endblock %}
 {% block content %}
@@ -35,7 +34,8 @@
 </nav>
 
 {% if t['status'] == 'completed' %}
-<div class="card champ" data-party="{{ t['id'] }}" onclick="launchConfetti()" title="Click for confetti!" style="border-color:#5a4a18;margin-bottom:16px">
+<div class="card champ" data-party="{{ t.id }}">
+  <button type="button" class="replay" hidden>Celebrate again</button>
   <span class="trophy">&#127942;</span> <strong>Champion: {{ t['winner_name'] }}</strong>
   <span class="muted">({{ t['winner_points'] }} pts)</span><br>
   <span class="muted">Top scoring team: {{ t['top_scorer_name'] }} ({{ t['top_scorer_goals'] }} goals)
@@ -45,11 +45,14 @@
 
 {% if change or featured %}
 <section class="board {{ 'updated' if change }}" aria-label="Match scoreboard" role="status">
+  {% if featured and (not change or change.action != 'deleted') %}
+  <button type="button" class="replay" hidden>Replay</button>
+  {% endif %}
   <div class="board-label">
     {% if change %}Result {{ change.action }} · Table updated{% else %}Latest result{% endif %}
   </div>
   {% if featured %}
-  <div class="scoreline">
+  <div class="scoreline" data-goals="{{ featured.home_goals + featured.away_goals }}">
     <strong>{{ featured.home_name }}</strong>
     <span class="plate">{{ featured.home_goals }}</span>
     <span aria-hidden="true">:</span>

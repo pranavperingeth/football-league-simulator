@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='programme.css') }}">
   <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='celebrate.js') }}" defer></script>
   {% block scripts %}{% endblock %}
 </head>
 {% macro csrf_field() %}<input type="hidden" name="_csrf" value="{{ csrf_token() }}">{% endmacro %}

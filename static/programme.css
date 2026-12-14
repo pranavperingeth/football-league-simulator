@@ -173,3 +173,136 @@ tr.first .pos, .pts { color: var(--accent); font-weight: 900; }
   to { transform: rotateX(0); }
 }
 @keyframes ink { from { opacity: 0; transform: translateY(4px); } }
+
+/* The celebration is clipped to the scoreboard, leaving the page interactive. */
+.board, .champ { position: relative; isolation: isolate; }
+.champ { cursor: default; margin-bottom: 16px; padding-right: 155px; min-height: 130px; }
+.replay {
+  position: absolute;
+  inset: 7px 8px auto auto;
+  min-height: 40px;
+  border: 1px solid currentColor;
+  padding: 6px 10px;
+  font-size: .8rem;
+  background: #0f5b3a;
+  color: white;
+}
+.board-label { padding-inline: 65px; }
+.celebration {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  container-type: size;
+  overflow: hidden;
+  border-radius: inherit;
+  display: grid;
+  place-items: center;
+}
+.celebration i {
+  position: absolute;
+  top: 80%;
+  width: 8px;
+  height: 16px;
+  animation: cannon 1.32s linear both, loft 1.32s ease-out both;
+}
+.celebration .flying-sticker {
+  display: grid;
+  place-items: center;
+  background: white;
+  color: #0f5b3a;
+  border-radius: 50%;
+  width: 1.45em;
+  height: 1.45em;
+  font: normal clamp(15px,3cqw,26px)/1 var(--display);
+  box-shadow: 0 3px 0 #10211766;
+}
+.roar {
+  position: relative;
+  z-index: 1;
+  padding: .08em .32em;
+  background: #c4f4d7;
+  color: #092c20;
+  border: 4px solid white;
+  box-shadow: 5px 6px #061d15;
+  font: italic 900 min(8cqw,45cqh,72px)/1 var(--display);
+  font-stretch: 68%;
+  letter-spacing: -.03em;
+  animation: roar 1.18s both;
+}
+@keyframes cannon {
+  from { opacity: 0; transform: translateX(0) rotate(0deg); }
+  8% { opacity: 1; }
+  to { transform: translateX(var(--travel)) rotate(var(--turn)); }
+}
+@keyframes loft {
+  from { translate: 0 0; }
+  43% { translate: 0 var(--height); animation-timing-function: ease-in; }
+  to { translate: 0 45cqh; }
+}
+@keyframes roar {
+  0%, 9% { opacity: 0; transform: translateY(65%) rotate(-17deg) scale(.25); }
+  25% { opacity: 1; transform: rotate(-6deg) scale(1.15); }
+  38%, 69% { opacity: 1; transform: rotate(-4deg); }
+  100% { opacity: 0; transform: translateY(-85%) rotate(4deg) scale(.88); }
+}
+@media (max-width: 580px) {
+  .board-label { padding: 0 60px 0 0; text-align: left; min-height: 26px; }
+  .champ { padding: 16px 16px 60px; }
+  .champ .replay { inset: auto auto 8px 16px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hero { isolation: isolate; container-type: inline-size; }
+  .hero::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(115deg,transparent 34%,#defff72b 47%,#ffffff40 50%,transparent 65%);
+    animation: floodlight 1.35s ease-out both;
+  }
+  .ticket { animation: stamp .75s .32s both; }
+  .hero::before {
+    content: "⚽";
+    pointer-events: none;
+    position: absolute;
+    bottom: 10px;
+    left: 0;
+    font-size: clamp(22px,3vw,38px);
+    line-height: 1;
+    animation: volley 1.2s ease-in both;
+  }
+  .hero h1 { animation: kick-off .65s cubic-bezier(.16,.88,.28,1) both; }
+  .dealt { animation: deal .58s var(--deal-delay) both; }
+  .dealt .medal { animation: medal-spin .75s var(--deal-delay) backwards; }
+  .standings tr[data-move]:first-child .shirt { animation: medal-spin .68s 1s backwards; }
+  .standings tr[data-move]:first-child .pts { animation: points 1s .92s; }
+}
+@keyframes volley {
+  0% { transform: translateX(-55px) rotate(0); }
+  44% { transform: translate(40cqw,-2px) rotate(370deg); animation-timing-function: ease-out; }
+  68% { transform: translate(67cqw,-28px) rotate(560deg); animation-timing-function: ease-in; }
+  82% { transform: translateX(81cqw) rotate(690deg); }
+  100% { transform: translate(105cqw,-12px) rotate(910deg); }
+}
+@keyframes floodlight { from { transform: translateX(-95%); } to { transform: translateX(95%); } }
+@keyframes kick-off { from { opacity: 0; transform: translateX(-12%) skewX(-14deg); } }
+@keyframes stamp {
+  from { opacity: 0; transform: scale(2.3) rotate(-18deg); }
+  40% { opacity: 1; transform: scale(.85) rotate(13deg); }
+  65% { transform: scale(1.08) rotate(7deg); }
+  to { transform: rotate(10deg); }
+}
+@keyframes deal {
+  from { opacity: 0; translate: 0 28px; rotate: -5deg; scale: .9; }
+  72% { opacity: 1; translate: 0 -4px; rotate: 1deg; }
+  to { opacity: 1; translate: none; rotate: none; scale: none; }
+}
+@keyframes medal-spin {
+  from { transform: perspective(320px) rotateY(-360deg) scale(.4); }
+  70% { transform: perspective(320px) rotateY(12deg) scale(1.25); }
+}
+@keyframes points { 30% { background: #0f5b3a; color: white; } }
+@media (prefers-reduced-motion: reduce) {
+  .celebration, .replay { display: none; }
+}
