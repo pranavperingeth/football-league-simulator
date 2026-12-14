@@ -1,0 +1,128 @@
+@import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..100,400..900&display=swap');
+
+:root {
+  color-scheme: light;
+  --bg: #fff;
+  --card: white;
+  --text: #111914;
+  --muted: #526259;
+  --input: #fff;
+  --raised: #eef4ef;
+  --line: #d2dbd4;
+  --accent: #0f5b3a;
+  --positive: #0f5b3a;
+  --blue: #263f94;
+  --gold: #63461a;
+  --red: #a32626;
+  --display: Archivo, Impact, 'Arial Narrow', sans-serif;
+}
+body { font-family: Archivo, Arial, sans-serif; }
+header { background: white; border-bottom: 2px solid var(--text); }
+.brand, h1, h2, h3, .stat .value, .league-card h3, .team strong, .score {
+  font-family: var(--display);
+  font-stretch: 72%;
+  font-weight: 900;
+  letter-spacing: -.025em;
+}
+.brand { font-size: 1.65rem; font-style: italic; letter-spacing: -.055em; }
+.brand-mark, .league-mark {
+  color: white;
+  background: repeating-linear-gradient(90deg,#0f5b3a 0 8px,#19764c 8px 16px);
+  clip-path: polygon(0 0,100% 0,96% 71%,50% 100%,4% 71%);
+  border: 0;
+  border-radius: 0;
+  padding-bottom: 3px;
+}
+nav a[aria-current], .avatar { background: #d7eedf; color: #10452c; }
+button, .btn { background: var(--accent); color: white; border-radius: 6px; }
+button.secondary, .btn.secondary { border-color: #98ab9e; background: white; color: var(--text); }
+input, select, textarea { border-color: #84958b; }
+input::placeholder, textarea::placeholder { color: #68766f; }
+:focus-visible { outline-color: #2855c7; }
+.card { border-radius: 9px; }
+.hero {
+  position: relative;
+  border-radius: 12px;
+  border: 0;
+  background-image: linear-gradient(92deg,#092e23 5%,#0f4936ec 34%,#082d2233 80%),url(stadium.webp);
+}
+.hero-content { width: min(100%,680px); }
+.hero h1 { color: white; font-stretch: 65%; text-transform: uppercase; font-size: clamp(2.45rem,6.2vw,5rem); line-height: .97; }
+.hero p { color: white; line-height: 1.55; }
+.hero .btn:first-child { background: #cbf1dc; color: #0b3827; }
+.hero .secondary { color: white; background: #0b3128cd; border-color: #ffffff91; }
+.ticket {
+  position: absolute; right: 4%; top: 10%; transform: rotate(10deg);
+  background: #b7d4fa; padding: 7px 13px; color: #132b53;
+  font: 900 1.1rem var(--display); font-stretch: 70%;
+  border: 4px solid white; border-radius: 7px;
+  outline: 1px dashed #132b53; outline-offset: -7px;
+  box-shadow: 1px 4px 0 #061e2060;
+}
+.league-grid { grid-template-columns: repeat(auto-fill,minmax(min(100%,310px),1fr)); }
+.league-card { border-top: 5px solid var(--accent); }
+.league-card:nth-child(3n+2) { border-top-color: #4155a2; }
+.league-card:nth-child(3n+3) { border-top-color: #754478; }
+.league-card:hover { background: #f5faf7; border-color: var(--accent); }
+.league-card h3 { font-size: 1.55rem; }
+.league-mark { width: 48px; height: 52px; transform: rotate(-7deg); }
+.league-card:nth-child(3n+2) .league-mark { background: repeating-linear-gradient(45deg,#263c79 0 8px,#4155a2 8px 16px); }
+.league-card:nth-child(3n+3) .league-mark { background: #754478; }
+.badge.completed { background: #e5eafa; color: #273c70; }
+.badge.ongoing, .flash.ok, .race, .champ { background: #e2f4e8; color: #164931; border-color: #94c6a4; }
+.flash.error, button.danger { background: #fff1ef; color: #981f1c; border-color: #e99b95; }
+.league-header h1 { text-transform: uppercase; }
+.section-nav { border-bottom: 2px solid; }
+.section-nav a { color: #174633; background: var(--raised); }
+table { font-variant-numeric: tabular-nums; }
+th { background: #edf3ef; color: #33473d; }
+.standings { padding: 0; }
+.standings .team strong { font-size: 1.12rem; }
+tr.first td { background: #e4f4e9; }
+tr.first .pos, .pts { color: var(--accent); font-weight: 900; }
+.form .W, .form .L { color: white; }
+.form .D { background: #dde3e0; }
+.form span { border-radius: 4px; }
+.shirt {
+  display: inline-grid; place-items: center; width: 32px; height: 29px;
+  margin-right: 5px; vertical-align: middle;
+  background: repeating-linear-gradient(90deg,#094930 0 6px,#0f6841 6px 12px);
+  color: white; font: 900 15px var(--display); transform: rotate(-6deg);
+  clip-path: polygon(32% 0,41% 10%,59% 10%,68% 0,100% 21%,87% 50%,76% 43%,76% 100%,24% 100%,24% 43%,13% 50%,0 21%);
+}
+.kit-1 { background: linear-gradient(50deg,#183678 42%,#425aaa 42% 58%,#183678 58%); }
+.kit-2 { background: repeating-linear-gradient(#69365d 0 6px,#843371 6px 12px); }
+.kit-3 { background: #1e2730; }
+.kit-4 { background: linear-gradient(90deg,#056067 50%,#0e7073 50%); }
+.season-stats { margin-top: 28px; }
+.award { position: relative; padding: 24px 16px 18px; margin-top: 16px; background: #e2f4e8; border: 5px solid white; box-shadow: 0 1px 6px #12291933; transform: rotate(-1deg); }
+.award:nth-child(even) { transform: rotate(1deg); background: #e7ebff; }
+.medal { display: grid; place-items: center; width: 44px; height: 44px; margin: -44px 0 9px; background: white; border-radius: 50%; font-size: 26px; box-shadow: 0 2px 3px #132b5320; }
+.score { background: #103b2b; color: white; white-space: nowrap; }
+.bar { background: #e3eae6; }
+.h2h-bar .a, .h2h-bar .b { color: white; }
+.champ, .flame { animation: none; }
+.row > *, .row2 > *, .league-header > *, .stack > * { min-width: 0; }
+@media (max-width: 720px) {
+  .hero { background-image: linear-gradient(90deg,#082f25f7,#082f2599),url(stadium.webp); }
+  .ticket { top: 16px; right: 14px; font-size: .82rem; }
+  .hero-content { padding: 68px 20px 28px; }
+  .nav nav a, .section-nav a { padding: 8px; font-size: .81rem; }
+  .grid.cols4 { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .standings td, .standings th { padding: 10px 6px; }
+  .standings .team { white-space: normal; overflow-wrap: anywhere; min-width: 95px; }
+  .standings .team strong { font-size: .97rem; }
+  .standings .shirt { display: none; }
+  .match > div:first-child { flex-basis: 100% !important; }
+  .row { grid-template-columns: minmax(0,1fr) 74px; }
+  .row > :nth-child(4) { grid-area: 2 / 1; }
+  .row > :nth-child(3) { grid-area: 2 / 2; }
+  .brand { font-size: 1.4rem; }
+  .nav-actions { gap: 8px; }
+  .nav-actions .btn { padding-inline: 8px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .league-mark, .shirt, .award, .btn { transition: transform .18s ease; }
+  .league-card:hover .league-mark, tr:hover .shirt, .award:hover { transform: rotate(3deg) scale(1.07); }
+  .btn:active { transform: translateY(2px); }
+}

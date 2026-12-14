@@ -756,7 +756,7 @@ def register():
 #         if linked:
 #             if link_user is None or link_user == linked["user_id"]:
 #                 return linked["user_id"], None
-#             return None, "This Google account is already connected to another Matchday account."
+#             return None, "This Google account is already connected to another Gaffer account."
 
 #         account = db.execute(
 #             """SELECT id, password_hash,
@@ -766,9 +766,9 @@ def register():
 #         ).fetchone()
 #         if link_user is not None:
 #             if account is None or account["id"] != link_user:
-#                 return None, "Choose the Google account with the same email address as your Matchday account."
+#                 return None, "Choose the Google account with the same email address as your Gaffer account."
 #             if account["google_connected"]:
-#                 return None, "This Matchday account already has a connected Google account."
+#                 return None, "This Gaffer account already has a connected Google account."
 #         elif account is not None:
 #             if account["google_connected"]:
 #                 return None, "This email is connected to a different Google account."

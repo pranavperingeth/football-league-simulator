@@ -43,20 +43,6 @@
 </div>
 {% endif %}
 
-<div class="grid cols4">
-  <div class="card stat"><div class="label">Leader</div>
-    <div class="value">{% if match_count %}{{ table[0]['name'] }}{% else %}-{% endif %}</div>
-    <div class="small">{% if match_count %}{{ table[0]['pts'] }} pts{% endif %}</div></div>
-  <div class="card stat"><div class="label">Top scoring team</div>
-    <div class="value">{% if match_count %}{{ scorers[0]['name'] }}{% else %}-{% endif %}</div>
-    <div class="small">{% if match_count %}{{ scorers[0]['gf'] }} goals{% endif %}</div></div>
-  <div class="card stat"><div class="label">Best defence</div>
-    <div class="value">{% if best_defence %}{{ best_defence['name'] }}{% else %}-{% endif %}</div>
-    <div class="small">{% if best_defence %}{{ best_defence['ga'] }} conceded{% endif %}</div></div>
-  <div class="card stat"><div class="label">Matches played</div>
-    <div class="value">{{ match_count }}</div></div>
-</div>
-
 <h2 id="standings">Standings</h2>
 {% if title_race and t['status'] == 'ongoing' %}
 <div class="card race" style="margin-bottom:12px">
@@ -74,7 +60,7 @@
   {% for r in table %}
     <tr class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
       <td class="pos">{{ r['pos'] }}{% if r['move'] > 0 %}<span class="up" title="Up since last result">&#9650;{{ r['move'] }}</span>{% elif r['move'] < 0 %}<span class="down" title="Down since last result">&#9660;{{ -r['move'] }}</span>{% endif %}</td>
-      <td class="team">{{ r['name']|emoji }} <strong>{{ r['name'] }}</strong>
+      <td class="team"><span class="shirt kit-{{ r.id % 5 }}" aria-hidden="true">{{ r.name[:1]|upper }}</span> <strong>{{ r['name'] }}</strong>
         {% if r['badge'] %}<span class="{{ 'flame' if r['badge'] == '🔥' else '' }}" title="{{ r['badge_tip'] }}">{{ r['badge'] }}</span>{% endif %}
         {% if r['title_status'] == 'clinched' %}<span title="Champions!">&#128081;</span>{% elif r['title_status'] == 'out' %}<span class="muted" title="Can no longer catch the leader">&#10006;</span>{% endif %}</td>
       <td>{{ r['p'] }}</td><td>{{ r['w'] }}</td><td>{{ r['d'] }}</td><td>{{ r['l'] }}</td>
@@ -255,11 +241,25 @@
   </div>
 </div>
 
+<div class="grid cols4 season-stats">
+  <div class="card stat"><div class="label">Leader</div>
+    <div class="value">{% if match_count %}{{ table[0]['name'] }}{% else %}-{% endif %}</div>
+    <div class="small">{% if match_count %}{{ table[0]['pts'] }} pts{% endif %}</div></div>
+  <div class="card stat"><div class="label">Top scoring team</div>
+    <div class="value">{% if match_count %}{{ scorers[0]['name'] }}{% else %}-{% endif %}</div>
+    <div class="small">{% if match_count %}{{ scorers[0]['gf'] }} goals{% endif %}</div></div>
+  <div class="card stat"><div class="label">Best defence</div>
+    <div class="value">{% if best_defence %}{{ best_defence['name'] }}{% else %}-{% endif %}</div>
+    <div class="small">{% if best_defence %}{{ best_defence['ga'] }} conceded{% endif %}</div></div>
+  <div class="card stat"><div class="label">Matches played</div>
+    <div class="value">{{ match_count }}</div></div>
+</div>
+
 {% if awards %}
-<h2>&#127941; Fun awards</h2>
+<h2>Matchday stickers</h2>
 <div class="grid cols4">
   {% for icon, title, who, sub in awards %}
-  <div class="card stat award"><div class="label">{{ icon }} {{ title }}</div>
+  <div class="card stat award"><span class="medal" aria-hidden="true">{{ icon }}</span><div class="label">{{ title }}</div>
     <div class="value">{{ who }}</div><div class="small">{{ sub }}</div></div>
   {% endfor %}
 </div>

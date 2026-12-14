@@ -1,6 +1,6 @@
-# Matchday · eFootball League Manager
+# Gaffer · eFootball League Manager
 
-Matchday uses Flask, Jinja, SQLite, and plain CSS and JavaScript. Each account has a dashboard for the leagues it owns or joins. Create a league with at least two teams, then open **Invite players** on the league page to copy its join code. Friends can sign in, choose **Join with a code**, and enter the code to add that league to their dashboard.
+Gaffer uses Flask, Jinja, SQLite, and plain CSS and JavaScript. Each account has a dashboard for the leagues it owns or joins. Create a league with at least two teams, then open **Invite players** on the league page to copy its join code. Friends can sign in, choose **Join with a code**, and enter the code to add that league to their dashboard.
 
 Owners manage fixtures, add and correct results, and finish or reopen leagues. Members can read standings, fixtures, and results. Replacing a join code disables the old code and keeps current members enrolled. The Hall of Fame and Head to Head only use leagues the signed-in account can access.
 

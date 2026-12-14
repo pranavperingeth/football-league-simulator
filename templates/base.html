@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#10111a">
-  <title>{% block title %}My leagues{% endblock %} · Matchday</title>
+  <meta name="theme-color" content="#ffffff">
+  <title>{% block title %}My leagues{% endblock %} · Gaffer</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='components.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='programme.css') }}">
   <script src="{{ url_for('static', filename='app.js') }}" defer></script>
   {% block scripts %}{% endblock %}
 </head>
@@ -15,7 +16,7 @@
 <a class="skip" href="#content">Skip to content</a>
 <header>
   <div class="wrap nav">
-    <a class="brand" href="{{ url_for('index') }}"><span class="brand-mark" aria-hidden="true">M</span> Matchday</a>
+    <a class="brand" href="{{ url_for('index') }}"><span class="brand-mark" aria-hidden="true">G</span> Gaffer</a>
     {% if g.user %}
       <nav aria-label="Main navigation">
         {% for endpoint, label in [('index', 'My leagues'), ('hall_of_fame', 'Hall of Fame'), ('head_to_head', 'Head to Head')] %}
