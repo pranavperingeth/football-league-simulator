@@ -5,11 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
   <title>{% block title %}My leagues{% endblock %} · Gaffer</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='components.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='programme.css', v=3) }}">
-  <script src="{{ url_for('static', filename='app.js', v=2) }}" defer></script>
-  <script src="{{ url_for('static', filename='celebrate.js') }}" defer></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..100,400..900&display=swap">
+  <link rel="stylesheet" href="{{ asset_url('components.css') }}">
+  <link rel="stylesheet" href="{{ asset_url('app.css') }}">
+  <link rel="stylesheet" href="{{ asset_url('programme.css') }}">
+  <script src="{{ asset_url('app.js') }}" defer></script>
+  <script src="{{ asset_url('celebrate.js') }}" defer></script>
   {% block scripts %}{% endblock %}
 </head>
 {% macro csrf_field() %}<input type="hidden" name="_csrf" value="{{ csrf_token() }}">{% endmacro %}
@@ -25,7 +28,7 @@
         {% endfor %}
       </nav>
       <details class="account">
-        <summary aria-label="Account menu"><span class="avatar" aria-hidden="true">{{ g.user['name'][0]|upper }}</span><span class="account-name">{{ g.user['name'] }}</span><span aria-hidden="true">⌄</span></summary>
+        <summary aria-label="Account menu"><span class="avatar" aria-hidden="true">{{ g.user['name'][:1]|upper }}</span><span class="account-name">{{ g.user['name'] }}</span><span aria-hidden="true">⌄</span></summary>
         <div class="account-menu card">
           <strong>{{ g.user['name'] }}</strong>
           <p class="muted">{{ g.user['email'] }}</p>

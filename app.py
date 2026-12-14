@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS matches (
     stats_json TEXT,
     CHECK (home_id != away_id)
 );
+CREATE INDEX IF NOT EXISTS matches_by_league ON matches(tournament_id);
 
 CREATE TABLE IF NOT EXISTS fixtures (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,6 +119,8 @@ CREATE TABLE IF NOT EXISTS fixtures (
     match_id INTEGER REFERENCES matches(id) ON DELETE SET NULL,
     CHECK (home_id != away_id)
 );
+CREATE INDEX IF NOT EXISTS fixtures_by_league ON fixtures(tournament_id);
+CREATE INDEX IF NOT EXISTS fixtures_by_match ON fixtures(match_id);
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -133,7 +136,7 @@ CREATE TABLE IF NOT EXISTS google_accounts (
 CREATE TABLE IF NOT EXISTS cup_byes (
     tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
     stage INTEGER NOT NULL,
-    team_id INTEGER NOT NULL REFERENCES teams(id),
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     PRIMARY KEY (tournament_id, stage)
 );
 
@@ -252,13 +255,36 @@ def response_headers(response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
+    if app.config["SESSION_COOKIE_SECURE"]:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
 
+_asset_versions = {}
+
+
+def asset_url(filename):
+    version = _asset_versions.get(filename)
+    if version is None:
+        path = os.path.join(app.static_folder, filename)
+        version = int(os.path.getmtime(path)) if os.path.exists(path) else 1
+        _asset_versions[filename] = version
+    return url_for("static", filename=filename, v=version)
+
+
+def round_title(count):
+    return {2: "Final", 4: "Semi-finals", 8: "Quarter-finals"}.get(count, f"Round of {count}")
+
+
 @app.context_processor
 def inject_globals():
-    return {"csrf_token": csrf_token, "google_enabled": google_client is not None}
+    return {
+        "csrf_token": csrf_token,
+        "google_enabled": google_client is not None,
+        "asset_url": asset_url,
+        "round_title": round_title,
+    }
 
 
 def login_required(view):
@@ -277,11 +303,22 @@ def client_address():
     return request.remote_addr or ""
 
 
+def is_rate_limited(action, actor, limit):
+    """Return True if actor has already reached limit in the current 15-minute window."""
+    window = int(time()) // 900
+    row = get_db().execute(
+        "SELECT count FROM attempts WHERE action = ? AND actor = ? AND window = ?",
+        (action, actor, window),
+    ).fetchone()
+    return bool(row and row["count"] >= limit)
+
+
 def record_attempt(action, actor, limit):
     """Count attempts across WSGI workers in a fifteen-minute window."""
     db = get_db()
     window = int(time()) // 900
     with db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM attempts WHERE window < ?", (window,))
         db.execute(
             """INSERT INTO attempts (action, actor, window, count) VALUES (?, ?, ?, 1)
@@ -397,8 +434,8 @@ def parse_team_names(raw):
     seen, names = set(), []
     for part in (raw or "").replace(",", "\n").splitlines():
         name = " ".join(part.split())
-        if name and name.lower() not in seen:
-            seen.add(name.lower())
+        if name and name.casefold() not in seen:
+            seen.add(name.casefold())
             names.append(name)
     return names
 
@@ -413,7 +450,7 @@ def get_known_teams(db):
            ON lm.tournament_id = tm.tournament_id WHERE lm.user_id = ?""",
         (g.user["id"],),
     ):
-        key = r["name"].strip().lower()
+        key = r["name"].strip().casefold()
         if key not in stats:
             stats[key] = {"name": r["name"], "tournaments": 0, "titles": 0}
         stats[key]["tournaments"] += 1
@@ -422,11 +459,11 @@ def get_known_teams(db):
            ON lm.tournament_id = t.id WHERE t.winner_name IS NOT NULL AND lm.user_id = ?""",
         (g.user["id"],),
     ):
-        key = r["winner_name"].strip().lower()
+        key = r["winner_name"].strip().casefold()
         if key in stats:
             stats[key]["titles"] += 1
     return sorted(
-        stats.values(), key=lambda s: (-s["tournaments"], s["name"].lower())
+        stats.values(), key=lambda s: (-s["tournaments"], s["name"].casefold())
     )
 
 
@@ -516,7 +553,7 @@ def compute_table(db, tid, skip_last=False, league_only=False):
         r["form"] = seq[-5:]
     table = sorted(
         (rows[t["id"]] for t in teams if not t["removed"]),
-        key=lambda r: (-r["pts"], -r["gd"], -r["gf"], r["name"].lower()),
+        key=lambda r: (-r["pts"], -r["gd"], -r["gf"], r["name"].casefold()),
     )
     for i, r in enumerate(table, 1):
         r["pos"] = i
@@ -541,21 +578,12 @@ def win_chance(r_home, r_away):
     return 1 / (1 + 10 ** ((r_away - r_home) / 400))
 
 
-def compute_elo(db, tid=None):
-    """Replay visible matches (teams matched by
-    name) and return ({lowercase name: elo}, {lowercase name: nice name})."""
-    rows = db.execute(
-        """SELECT h.name AS hn, a.name AS an, m.home_goals AS hg, m.away_goals AS ag
-           FROM matches m
-           JOIN teams h ON h.id = m.home_id
-           JOIN teams a ON a.id = m.away_id
-           JOIN league_memberships lm ON lm.tournament_id = m.tournament_id
-           WHERE lm.user_id = ? AND (? IS NULL OR m.tournament_id = ?)
-           ORDER BY m.id""", (g.user["id"], tid, tid),
-    ).fetchall()
+def compute_elo_from_matches(rows):
+    """Replay match rows (with hn, an, hg, ag) in chronological order and
+    return ({casefolded name: elo}, {casefolded name: display name})."""
     elo, names = {}, {}
     for r in rows:
-        hk, ak = r["hn"].lower(), r["an"].lower()
+        hk, ak = r["hn"].casefold(), r["an"].casefold()
         names.setdefault(hk, r["hn"])
         names.setdefault(ak, r["an"])
         rh, ra = elo.get(hk, 1000.0), elo.get(ak, 1000.0)
@@ -565,6 +593,21 @@ def compute_elo(db, tid=None):
         elo[hk] = rh + k * (score - exp)
         elo[ak] = ra - k * (score - exp)
     return elo, names
+
+
+def compute_elo(db, tid=None):
+    """Replay visible matches (teams matched by
+    name) and return ({casefolded name: elo}, {casefolded name: nice name})."""
+    rows = db.execute(
+        """SELECT h.name AS hn, a.name AS an, m.home_goals AS hg, m.away_goals AS ag
+           FROM matches m
+           JOIN teams h ON h.id = m.home_id
+           JOIN teams a ON a.id = m.away_id
+           JOIN league_memberships lm ON lm.tournament_id = m.tournament_id
+           WHERE lm.user_id = ? AND (? IS NULL OR m.tournament_id = ?)
+           ORDER BY m.id""", (g.user["id"], tid, tid),
+    ).fetchall()
+    return compute_elo_from_matches(rows)
 
 
 TEAM_EMOJIS = ["⚽", "🦁", "🐯", "🦅", "🐺", "🦈", "🐉", "🔥", "⭐", "🌟",
@@ -674,7 +717,8 @@ def login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
-        if not record_attempt("login", client_address(), 30):
+        ip = client_address()
+        if is_rate_limited("login", ip, 30) or (email and is_rate_limited("login_email", email, 15)):
             return render_template("auth.html", email=email, error="Too many attempts. Try again in a few minutes."), 429
         if len(email) <= 254 and len(password) <= 128:
             user = get_db().execute(
@@ -684,6 +728,10 @@ def login():
             valid = check_password_hash(stored_hash or DUMMY_PASSWORD_HASH, password)
             if stored_hash and valid:
                 return sign_in(user["id"])
+        ip_ok = record_attempt("login", ip, 30)
+        email_ok = record_attempt("login_email", email, 15) if email else True
+        if not (ip_ok and email_ok):
+            return render_template("auth.html", email=email, error="Too many attempts. Try again in a few minutes."), 429
         return render_template("auth.html", email=email, error="Email or password is incorrect."), 400
     return render_template("auth.html", email=email)
 
@@ -841,57 +889,6 @@ def logout():
 @app.cli.command("assign-league")
 @click.argument("league_id", type=int)
 @click.argument("email")
-# @click.option("--google-only", is_flag=True, help="Reserve an account that activates through Google sign-in.")
-# def assign_league(league_id, email, google_only):
-#     """Assign an imported league to its owner."""
-#     email = email.strip().lower()
-#     if google_only and (not EMAIL_PATTERN.fullmatch(email) or not email.endswith("@gmail.com") or len(email) > 254):
-#         raise click.ClickException("A verified Gmail address is required for a Google-only reservation.")
-
-#     db = get_db()
-#     with db:
-#         db.execute("BEGIN IMMEDIATE")
-#         league = db.execute("SELECT name FROM tournaments WHERE id = ?", (league_id,)).fetchone()
-#         if not league:
-#             raise click.ClickException("League does not exist.")
-
-#         membership = db.execute(
-#             """SELECT lm.role, u.email, u.password_hash
-#                FROM league_memberships lm JOIN users u ON u.id = lm.user_id
-#                WHERE lm.tournament_id = ? ORDER BY lm.role = 'owner' DESC LIMIT 1""",
-#             (league_id,),
-#         ).fetchone()
-#         if membership:
-#             if (membership["role"] == "owner" and membership["email"] == email
-#                     and (not google_only or not membership["password_hash"])):
-#                 click.echo(f"{league['name']} is already assigned to {email}.")
-#                 return
-#             raise click.ClickException("This league has already been assigned.")
-
-#         account = db.execute(
-#             "SELECT id, password_hash FROM users WHERE email = ?", (email,)
-#         ).fetchone()
-#         if not account and not google_only:
-#             raise click.ClickException("No registered account has that email.")
-#         if account and google_only and account["password_hash"]:
-#             raise click.ClickException("That email belongs to a password account. Verify the account before assigning the league.")
-
-#         if account is None:
-#             user_id = db.execute(
-#                 "INSERT INTO users (name, email, password_hash) VALUES (?, ?, '')",
-#                 (email.split("@", 1)[0][:50], email),
-#             ).lastrowid
-#         else:
-#             user_id = account["id"]
-#         db.execute(
-#             "INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'owner')",
-#             (user_id, league_id),
-#         )
-#         if not google_only or db.execute("SELECT 1 FROM google_accounts WHERE user_id = ?", (user_id,)).fetchone():
-#             new_invite(db, league_id)
-#     click.echo(f"Assigned {league['name']} to {email}.")
-
-
 def assign_league(league_id, email):
     """Assign an imported league to a registered account."""
     db = get_db()
@@ -960,6 +957,15 @@ def cup_stage(db, tid):
     return db.execute("SELECT COALESCE(MAX(stage), 0) FROM fixtures WHERE tournament_id = ?", (tid,)).fetchone()[0]
 
 
+def bracket_order(n):
+    """Return standard knockout match order for n pairings so top seeds meet in the final."""
+    order = [0]
+    while len(order) < n:
+        size = len(order) * 2
+        order = [slot for seed in order for slot in (seed, size - 1 - seed)]
+    return [slot for slot in order if slot < n]
+
+
 def draw_round(db, tid, ids, stage):
     """Persist one random bye when odd. Avoid a second bye while others have had none."""
     if len(ids) < 2:
@@ -970,9 +976,10 @@ def draw_round(db, tid, ids, stage):
         ids.remove(lucky)
         db.execute("INSERT INTO cup_byes VALUES (?, ?, ?)", (tid, stage, lucky))
     if stage == 1:
-        # Pair the top seed with the lowest, then second with second-lowest.
+        # Pair top vs bottom seeds and place top seeds on opposite halves of the bracket.
         half = len(ids) // 2
-        ids = [team for pair in zip(ids[:half], reversed(ids)) for team in pair]
+        pairs = list(zip(ids[:half], reversed(ids)))
+        ids = [team for idx in bracket_order(half) for team in pairs[idx]]
     number = db.execute("SELECT COALESCE(MAX(round_no), 0) + 1 FROM fixtures WHERE tournament_id = ?",
                         (tid,)).fetchone()[0]
     db.executemany("""INSERT INTO fixtures (tournament_id, round_no, home_id, away_id, stage)
@@ -1120,8 +1127,15 @@ def update_limits(tid):
         abort(409)
     try:
         teams, members, mode = league_limits()
-        if league["format"] == "playoff" and teams < league["qualifiers"]:
-            raise ValueError("Keep enough spots for the knockout qualifiers.")
+        qualifiers = league["qualifiers"]
+        if league["format"] == "playoff":
+            if not cup_stage(db, tid) and "qualifiers" in request.form:
+                raw_q = request.form.get("qualifiers", "").strip()
+                if not re.fullmatch(r"[0-9]{1,2}", raw_q) or not 2 <= int(raw_q) <= teams:
+                    raise ValueError("Choose at least two qualifiers within your team limit.")
+                qualifiers = int(raw_q)
+            if teams < qualifiers:
+                raise ValueError("Keep enough spots for the knockout qualifiers.")
         if teams < db.execute("SELECT COUNT(*) FROM teams WHERE tournament_id = ? AND removed = 0", (tid,)).fetchone()[0]:
             raise ValueError("Remove teams before lowering the team limit.")
         if members and members < db.execute("SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)).fetchone()[0]:
@@ -1129,8 +1143,10 @@ def update_limits(tid):
     except ValueError as error:
         flash(str(error), "error")
     else:
-        db.execute("UPDATE tournaments SET max_teams = ?, max_members = ?, result_mode = ? WHERE id = ?",
-                   (teams, members, mode, tid))
+        db.execute(
+            "UPDATE tournaments SET max_teams = ?, max_members = ?, result_mode = ?, qualifiers = ? WHERE id = ?",
+            (teams, members, mode, qualifiers, tid),
+        )
         db.commit()
         flash("League settings saved.", "ok")
     return redirect(url_for("tournament", tid=tid))
@@ -1198,12 +1214,14 @@ def join_league():
     db.execute("BEGIN IMMEDIATE")
     invite = db.execute("SELECT tournament_id FROM league_invites WHERE code = ?", (code,)).fetchone()
     if not invite:
+        db.rollback()
         return render_template("join.html", error="That code is invalid. Check it with the league owner."), 400
     tid = invite["tournament_id"]
     league = db.execute("SELECT * FROM tournaments WHERE id = ?", (tid,)).fetchone()
     uid = g.user["id"]
     if db.execute("SELECT 1 FROM teams WHERE tournament_id = ? AND manager_id = ? AND removed = 1",
                   (tid, uid)).fetchone():
+        db.rollback()
         return render_template("join.html", error="The owner removed you from this league."), 403
     added = db.execute(
         """INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'member')
@@ -1254,7 +1272,7 @@ def create_tournament():
     typed_names = parse_team_names(request.form.get("teams", ""))
     seen, team_names = set(), []
     for n in existing_picks + typed_names:
-        key = n.lower()
+        key = n.casefold()
         if n and key not in seen:
             seen.add(key)
             team_names.append(n)
@@ -1348,33 +1366,6 @@ def tournament(tid):
     db = get_db()
     db.execute("BEGIN")
     t = get_tournament(db, tid)
-    stage = cup_stage(db, tid)
-    all_stats, match_count = compute_table(db, tid)
-    table = compute_table(db, tid, league_only=True)[0] if stage and t["format"] == "playoff" else all_stats
-    change = session.get("table_change")
-    if change and change["tid"] == tid:
-        session.pop("table_change")
-        prev_pos = {team: i for i, team in enumerate(change["previous"], 1)}
-    else:
-        change = None
-        prev_table, _ = compute_table(db, tid, skip_last=True)
-        prev_pos = {row["id"]: row["pos"] for row in prev_table} if match_count >= 2 else {}
-    if stage:
-        prev_pos = {}
-    for row in table:
-        row["move"] = prev_pos.get(row["id"], row["pos"]) - row["pos"]
-    teams_sorted = sorted(table, key=lambda r: r["name"].lower())
-    matches = db.execute(
-        """SELECT m.*, h.name AS home_name, a.name AS away_name
-           FROM matches m
-           JOIN teams h ON h.id = m.home_id
-           JOIN teams a ON a.id = m.away_id
-           WHERE m.tournament_id = ? ORDER BY m.id DESC""",
-        (tid,),
-    ).fetchall()
-    scorers = sorted(all_stats, key=lambda r: (-r["gf"], r["name"].lower()))
-    played = [r for r in table if r["p"] > 0]
-    best_defence = min(played, key=lambda r: (r["ga"], r["name"].lower())) if played else None
     fixture_rows = db.execute(
         """SELECT f.*, h.name AS home_name, a.name AS away_name,
                   h.manager_id AS home_manager, a.manager_id AS away_manager,
@@ -1391,8 +1382,41 @@ def tournament(tid):
            WHERE f.tournament_id = ? ORDER BY f.round_no, f.id""",
         (tid,),
     ).fetchall()
-    elo, _names = compute_elo(db, tid)
-    key_of = {r["id"]: r["name"].lower() for r in table}
+    stage = max((f["stage"] for f in fixture_rows), default=0)
+    all_stats, match_count = compute_table(db, tid)
+    table = compute_table(db, tid, league_only=True)[0] if stage and t["format"] == "playoff" else all_stats
+    change = session.get("table_change")
+    if change and change["tid"] == tid:
+        session.pop("table_change")
+        prev_pos = {team: i for i, team in enumerate(change["previous"], 1)}
+    else:
+        change = None
+        if not stage and match_count >= 2:
+            prev_table, _ = compute_table(db, tid, skip_last=True)
+            prev_pos = {row["id"]: row["pos"] for row in prev_table}
+        else:
+            prev_pos = {}
+    if stage:
+        prev_pos = {}
+    for row in table:
+        row["move"] = prev_pos.get(row["id"], row["pos"]) - row["pos"]
+    teams_sorted = sorted(table, key=lambda r: r["name"].casefold())
+    matches = db.execute(
+        """SELECT m.*, h.name AS home_name, a.name AS away_name
+           FROM matches m
+           JOIN teams h ON h.id = m.home_id
+           JOIN teams a ON a.id = m.away_id
+           WHERE m.tournament_id = ? ORDER BY m.id DESC""",
+        (tid,),
+    ).fetchall()
+    scorers = sorted(all_stats, key=lambda r: (-r["gf"], r["name"].casefold()))
+    played = [r for r in all_stats if r["p"] > 0]
+    best_defence = min(played, key=lambda r: (r["ga"], r["name"].casefold())) if played else None
+    elo, _names = compute_elo_from_matches(
+        [{"hn": m["home_name"], "an": m["away_name"], "hg": m["home_goals"], "ag": m["away_goals"]}
+         for m in reversed(matches)]
+    )
+    key_of = {r["id"]: r["name"].casefold() for r in table}
     rounds = {}
     for f in fixture_rows:
         f = dict(f)
@@ -1406,12 +1430,35 @@ def tournament(tid):
     fixtures_total = len(fixture_rows)
     fixtures_played = sum(1 for f in fixture_rows if f["match_id"] is not None)
     title_race = build_title_race(table, fixture_rows, match_count) if t["format"] == "league" else None
-    byes = dict(db.execute("""SELECT b.stage, t.name FROM cup_byes b JOIN teams t ON t.id = b.team_id
-                             WHERE b.tournament_id = ?""", (tid,)))
+    byes, bye_ids = {}, {}
+    if stage:
+        for row in db.execute(
+            """SELECT b.stage, b.team_id, t.name FROM cup_byes b
+               JOIN teams t ON t.id = b.team_id WHERE b.tournament_id = ?""",
+            (tid,),
+        ):
+            byes[row["stage"]] = row["name"]
+            bye_ids[row["stage"]] = row["team_id"]
     cup_rounds = [games for games in rounds.values() if games[0]["stage"]]
-    winners = survivors(db, tid, stage) if stage else []
+    stage_games = [f for f in fixture_rows if f["stage"] == stage] if stage else []
+    winners = []
+    if stage and stage_games and all(f["match_id"] is not None for f in stage_games):
+        winners = [f["home_id"] if f["hg"] > f["ag"] else f["away_id"] for f in stage_games]
+        if stage in bye_ids:
+            winners.append(bye_ids[stage])
     champion = next((r for r in table if winners == [r["id"]]), None)
-    locked = roster_locked(db, t)
+    if t["format"] == "playoff":
+        locked = bool(stage)
+    else:
+        locked = t["format"] == "cup" and any(
+            f["match_id"] is not None or f["proposal_id"] is not None for f in fixture_rows
+        )
+    ready = (
+        t["format"] == "playoff"
+        and len(table) >= t["qualifiers"]
+        and not stage
+        and all(f["match_id"] is not None and f["proposal_id"] is None for f in fixture_rows)
+    )
     current_matches = {f["match_id"] for f in fixture_rows if f["stage"] == stage}
     frozen = {m["id"] for m in matches if stage and m["id"] not in current_matches}
     future = []
@@ -1420,7 +1467,7 @@ def tournament(tid):
         while remaining > 1:
             future.append(remaining)
             remaining = (remaining + 1) // 2
-    awards = build_awards(table, matches) if match_count and table else []
+    awards = build_awards(all_stats, matches) if match_count and all_stats else []
     def _with_extras(m):
         stats = None
         if m["stats_json"]:
@@ -1441,13 +1488,15 @@ def tournament(tid):
         members = dict(db.execute("""SELECT u.id, u.name FROM users u JOIN league_memberships lm
                                      ON lm.user_id = u.id WHERE lm.tournament_id = ? ORDER BY u.name""", (tid,)))
         invite = db.execute("SELECT code FROM league_invites WHERE tournament_id = ?", (tid,)).fetchone()
-    member_count = db.execute(
-        "SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)
-    ).fetchone()[0]
+        member_count = len(members)
+    else:
+        member_count = db.execute(
+            "SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)
+        ).fetchone()[0]
     return render_template(
         "tournament.html", t=t, featured=featured, quote=quote, change=change, table=table, teams=teams_sorted, matches=matches,
         stage=stage, future=future, cup_rounds=cup_rounds, byes=byes, champion=champion, locked=locked, frozen=frozen,
-        ready=ready_for_playoffs(db, t, table), match_count=match_count, scorers=scorers, best_defence=best_defence,
+        ready=ready, match_count=match_count, scorers=scorers, best_defence=best_defence,
         pending=[f for f in fixture_rows if f["proposal_id"]],
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
         fixtures_played=fixtures_played, title_race=title_race, awards=awards,
@@ -1588,10 +1637,10 @@ def fixture_result(fid):
     stats = sanitize_stats(request.form.get("stats_json"))
     if f["stage"] < cup_stage(db, tid):
         abort(409, "This round has already advanced.")
-    if f["stage"] and hg == ag:
-        flash("Knockouts need a winner. Include penalties in the score.", "error")
-    elif hg is None or ag is None:
+    if hg is None or ag is None:
         flash("Goals must be whole numbers between 0 and 99.", "error")
+    elif f["stage"] and hg == ag:
+        flash("Knockouts need a winner. Include penalties in the score.", "error")
     elif (request.form.get("proposal_id", "") != str(f["proposal_id"] or "")
           or request.form.get("match_id", "") != str(f["match_id"] or "")):
         flash("The score changed. Check the latest submission and try again.", "error")
@@ -1666,7 +1715,7 @@ def delete_match(mid):
         previous = standings_order(db, t["id"])
         discard_proposal(db, mid)
         db.execute("DELETE FROM matches WHERE id = ?", (mid,))
-        if not stage:
+        if not stage and db.execute("SELECT 1 FROM fixtures WHERE tournament_id = ?", (t["id"],)).fetchone():
             rebuild_schedule(db, t["id"])
         finish_result_change(db, t["id"], previous, "deleted")
     return redirect(url_for("tournament", tid=t["id"]))
@@ -1695,7 +1744,8 @@ def edit_match(mid):
         return redirect(url_for("tournament", tid=t["id"]))
     stats_json = sanitize_stats(request.form.get("stats_json"))
     if stage and hg == ag:
-        abort(409, "Knockouts need a winner. Include penalties in the score.")
+        flash("Knockouts need a winner. Include penalties in the score.", "error")
+        return redirect(url_for("tournament", tid=t["id"]))
     if stats_json is None:
         stats_json = m["stats_json"]  # keep existing stats if none resubmitted
     previous = standings_order(db, t["id"])
@@ -1730,7 +1780,7 @@ def finish_tournament(tid):
         if len(finalists) != 1:
             abort(409, "Play the knockout final before finishing.")
         winner = next(row for row in table if row["id"] == finalists[0])
-    top = sorted(table, key=lambda r: (-r["gf"], r["name"].lower()))[0]
+    top = sorted(table, key=lambda r: (-r["gf"], r["name"].casefold()))[0]
     db.execute(
         """UPDATE tournaments
            SET status = 'completed', finished_at = ?, winner_name = ?, winner_points = ?,
@@ -1814,7 +1864,7 @@ def hall_of_fame():
     stats = {}
 
     def entry(name):
-        key = name.lower()
+        key = name.casefold()
         if key not in stats:
             stats[key] = {"name": name, "titles": 0, "scorer_awards": 0, "p": 0,
                           "w": 0, "d": 0, "l": 0, "gf": 0, "ga": 0,
@@ -1866,11 +1916,11 @@ def hall_of_fame():
 
     all_time = sorted(
         stats.values(),
-        key=lambda s: (-s["titles"], -s["scorer_awards"], -s["gf"], s["name"].lower()),
+        key=lambda s: (-s["titles"], -s["scorer_awards"], -s["gf"], s["name"].casefold()),
     )
-    elo, _names = compute_elo(db)
+    elo, _names = compute_elo_from_matches(rows)
     for st in all_time:
-        st["elo"] = round(elo.get(st["name"].lower(), 1000))
+        st["elo"] = round(elo.get(st["name"].casefold(), 1000))
 
     records = []
     if rows:
@@ -1883,11 +1933,11 @@ def hall_of_fame():
             records.append(("🎆", "Most goals in a game",
                             f"{rec['hn']} {rec['hg']}-{rec['ag']} {rec['an']}",
                             f"{tot} goals · {rec['tn']}"))
-        streaker = max(stats.values(), key=lambda x: (x["best"], x["gf"]))
+        streaker = min(stats.values(), key=lambda x: (-x["best"], -x["gf"], x["name"].casefold()))
         if streaker["best"] >= 2:
             records.append(("🔥", "Longest win streak", streaker["name"],
                             f"{streaker['best']} wins in a row"))
-        gunner = max(stats.values(), key=lambda x: (x["gf"], x["name"].lower()))
+        gunner = min(stats.values(), key=lambda x: (-x["gf"], x["name"].casefold()))
         if gunner["gf"] > 0:
             records.append(("🎯", "Most goals all-time", gunner["name"],
                             f"{gunner['gf']} goals"))
@@ -1906,10 +1956,10 @@ def head_to_head():
            ON lm.tournament_id = tm.tournament_id WHERE lm.user_id = ?""",
         (g.user["id"],),
     ):
-        names.setdefault(r["name"].lower(), r["name"])
-    options = sorted(names.items(), key=lambda kv: kv[1].lower())
-    ka = request.args.get("a", "").lower()
-    kb = request.args.get("b", "").lower()
+        names.setdefault(r["name"].casefold(), r["name"])
+    options = sorted(names.items(), key=lambda kv: kv[1].casefold())
+    ka = request.args.get("a", "").casefold()
+    kb = request.args.get("b", "").casefold()
     res = None
     if ka and kb and ka != kb and ka in names and kb in names:
         res = {"an": names[ka], "bn": names[kb], "aw": 0, "bw": 0, "d": 0,
@@ -1922,12 +1972,14 @@ def head_to_head():
                JOIN teams a ON a.id = m.away_id
                JOIN tournaments t ON t.id = m.tournament_id
                JOIN league_memberships lm ON lm.tournament_id = t.id
-               WHERE lm.user_id = ? ORDER BY m.id DESC""", (g.user["id"],),
+               WHERE lm.user_id = ? ORDER BY m.id ASC""", (g.user["id"],),
         ).fetchall()
-        for r in rows:
-            if {r["hn"].lower(), r["an"].lower()} != {ka, kb}:
+        elo, _n = compute_elo_from_matches(rows)
+        for r in reversed(rows):
+            hk, ak = r["hn"].casefold(), r["an"].casefold()
+            if {hk, ak} != {ka, kb}:
                 continue
-            a_home = r["hn"].lower() == ka
+            a_home = hk == ka
             ag_, bg_ = (r["hg"], r["ag"]) if a_home else (r["ag"], r["hg"])
             res["agf"] += ag_
             res["bgf"] += bg_
@@ -1944,7 +1996,6 @@ def head_to_head():
             res["apct"] = round(res["aw"] * 100 / total)
             res["bpct"] = round(res["bw"] * 100 / total)
             res["dpct"] = 100 - res["apct"] - res["bpct"]
-        elo, _n = compute_elo(db)
         res["ea"] = round(win_chance(elo.get(ka, 1000.0), elo.get(kb, 1000.0)) * 100)
     return render_template("h2h.html", options=options, a=ka, b=kb, res=res)
 

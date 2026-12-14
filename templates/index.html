@@ -19,7 +19,7 @@
       <article class="card league-card">
         <a class="league-link" href="{{ url_for('tournament', tid=league['id']) }}">
           <div class="league-card-top">
-            <span class="league-mark" aria-hidden="true">{{ league['name'][0]|upper }}</span>
+            <span class="league-mark" aria-hidden="true">{{ league['name'][:1]|upper }}</span>
             <span class="badge {{ league['status'] }}">{{ 'Active' if league['status'] == 'ongoing' else 'Completed' }}</span>
           </div>
           <h3>{{ league['name'] }}</h3>

@@ -11,6 +11,13 @@
   </div>
 </div>
 <small class="muted">Members include the owner and spectators. Leave the member limit blank for unlimited access.</small>
+{% if t and t.format == 'playoff' and not stage %}
+<div>
+  <label for="qualifiers">Top teams advancing to knockouts</label>
+  <input id="qualifiers" name="qualifiers" type="number" min="2" max="{{ t.max_teams }}" required
+         value="{{ t.qualifiers }}">
+</div>
+{% endif %}
 {% set mode = t.result_mode if t else request.form.get('result_mode', 'own') %}
 <div>
   <label for="result_mode">Who can submit fixture scores?</label>

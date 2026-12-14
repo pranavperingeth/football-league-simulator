@@ -14,6 +14,8 @@ window.EFOOTBALL_SCAN = (function () {
     'https://unpkg.com/tesseract.js@5.0.4/dist/tesseract.min.js'
   ];
   var tesseractPromise = null;
+  var workerPromise = null;
+  var ocrQueue = Promise.resolve();
 
   function loadScript(src) {
     return new Promise(function (resolve, reject) {
@@ -58,23 +60,42 @@ window.EFOOTBALL_SCAN = (function () {
     });
   }
 
+  function getWorker() {
+    if (!workerPromise) {
+      workerPromise = ensureTesseract()
+        .then(function () { return Tesseract.createWorker('eng'); })
+        .then(function (w) {
+          return w.setParameters({ tessedit_pageseg_mode: '6' }).then(function () { return w; });
+        })
+        .catch(function (err) {
+          workerPromise = null;
+          throw err;
+        });
+    }
+    return workerPromise;
+  }
+
+  function resetWorker() {
+    var current = workerPromise;
+    workerPromise = null;
+    if (current) {
+      current.then(function (w) {
+        try { w.terminate(); } catch (e) {}
+      }).catch(function () {});
+    }
+  }
+
   function runOCR(file) {
-    var worker, image;
-    return ensureTesseract()
-      .then(function () { return upscale(file, 2); })
-      .then(function (img) { image = img; return Tesseract.createWorker('eng'); })
-      .then(function (w) {
-        worker = w;
-        return worker.setParameters({ tessedit_pageseg_mode: '6' });
-      })
-      .then(function () { return worker.recognize(image); })
-      .then(function (result) {
-        return worker.terminate().then(function () { return result; });
-      })
-      .catch(function (err) {
-        if (worker) { try { worker.terminate(); } catch (e) {} }
+    var job = ocrQueue.then(function () {
+      return Promise.all([upscale(file, 2), getWorker()]).then(function (pair) {
+        return pair[1].recognize(pair[0]);
+      }).catch(function (err) {
+        resetWorker();
         throw err;
       });
+    });
+    ocrQueue = job.catch(function () {});
+    return job;
   }
 
   // [stats key, regex that matches the OCR label, display suffix]
@@ -163,38 +184,83 @@ window.EFOOTBALL_SCAN = (function () {
     return parsed;
   }
 
-  function escapeHtml(s) {
-    var d = document.createElement('div');
-    d.textContent = s;
-    return d.innerHTML;
+  function createThumb(url) {
+    var img = document.createElement('img');
+    img.src = url;
+    img.alt = 'Uploaded screenshot preview';
+    img.style.maxWidth = '160px';
+    img.style.maxHeight = '90px';
+    img.style.borderRadius = '6px';
+    img.style.display = 'block';
+    img.style.marginBottom = '8px';
+    return img;
   }
 
-  function renderPreview(container, stats, rawText, ok, thumbDataUrl) {
+  function renderPreview(container, stats, rawText, ok, thumbUrl) {
     if (!container) return;
-    var hasAny = Object.keys(stats).length > 0;
-    var html = '<div class="scan-preview">';
-    if (thumbDataUrl) {
-      html += '<img src="' + thumbDataUrl + '" alt="Uploaded screenshot preview" ' +
-        'style="max-width:160px;max-height:90px;border-radius:6px;display:block;margin-bottom:8px">';
-    }
-    if (hasAny) {
-      html += '<strong style="font-size:.8rem">Also picked up from the screenshot:</strong><br>' +
-        Object.keys(stats).map(function (k) {
-          return '<span class="muted" style="font-size:.75rem">' + k.replace(/_/g, ' ') + ': ' +
-            stats[k][0] + ' - ' + stats[k][1] + '</span>';
-        }).join(' &middot; ') +
-        '<div class="warn" style="margin-top:6px;font-size:.75rem">Double-check the score fields above - OCR can misread digits.</div>';
+    var keys = Object.keys(stats);
+    var box = document.createElement('div');
+    box.className = 'scan-preview';
+    if (thumbUrl) box.appendChild(createThumb(thumbUrl));
+    if (keys.length > 0) {
+      var heading = document.createElement('strong');
+      heading.style.fontSize = '.8rem';
+      heading.textContent = 'Also picked up from the screenshot:';
+      box.appendChild(heading);
+      box.appendChild(document.createElement('br'));
+      keys.forEach(function (k, idx) {
+        if (idx > 0) box.appendChild(document.createTextNode(' \u00b7 '));
+        var item = document.createElement('span');
+        item.className = 'muted';
+        item.style.fontSize = '.75rem';
+        item.textContent = k.replace(/_/g, ' ') + ': ' + stats[k][0] + ' - ' + stats[k][1];
+        box.appendChild(item);
+      });
+      var warn = document.createElement('div');
+      warn.className = 'warn';
+      warn.style.marginTop = '6px';
+      warn.style.fontSize = '.75rem';
+      warn.textContent = 'Double-check the score fields above - OCR can misread digits.';
+      box.appendChild(warn);
     } else if (!ok) {
-      html += '<span class="muted" style="font-size:.78rem">No score or stats recognized from that image.</span>';
+      var empty = document.createElement('span');
+      empty.className = 'muted';
+      empty.style.fontSize = '.78rem';
+      empty.textContent = 'No score or stats recognized from that image.';
+      box.appendChild(empty);
     }
     if (rawText) {
-      html += '<details style="margin-top:8px"><summary style="font-size:.72rem;cursor:pointer;color:var(--muted)">' +
-        'Show recognized text (for troubleshooting)</summary>' +
-        '<pre style="white-space:pre-wrap;font-size:.7rem;margin:6px 0 0;color:var(--muted)">' +
-        escapeHtml(rawText) + '</pre></details>';
+      var details = document.createElement('details');
+      details.style.marginTop = '8px';
+      var summary = document.createElement('summary');
+      summary.style.fontSize = '.72rem';
+      summary.style.cursor = 'pointer';
+      summary.style.color = 'var(--muted)';
+      summary.textContent = 'Show recognized text (for troubleshooting)';
+      var pre = document.createElement('pre');
+      pre.style.whiteSpace = 'pre-wrap';
+      pre.style.fontSize = '.7rem';
+      pre.style.margin = '6px 0 0';
+      pre.style.color = 'var(--muted)';
+      pre.textContent = rawText;
+      details.appendChild(summary);
+      details.appendChild(pre);
+      box.appendChild(details);
     }
-    html += '</div>';
-    container.innerHTML = html;
+    container.replaceChildren(box);
+  }
+
+  function renderErrorPreview(container, thumbUrl, msg) {
+    if (!container) return;
+    var box = document.createElement('div');
+    box.className = 'scan-preview';
+    if (thumbUrl) box.appendChild(createThumb(thumbUrl));
+    var warn = document.createElement('span');
+    warn.className = 'warn';
+    warn.style.fontSize = '.78rem';
+    warn.textContent = 'OCR step failed: ' + msg;
+    box.appendChild(warn);
+    container.replaceChildren(box);
   }
 
   function setStatus(widget, text) {
@@ -227,6 +293,7 @@ window.EFOOTBALL_SCAN = (function () {
 
   function handle(inputEl) {
     var file = inputEl.files && inputEl.files[0];
+    inputEl.value = '';
     var form = inputEl.closest('form');
     var widget = inputEl.closest('.scan-widget');
     var compact = inputEl.closest('.fx-scan'); // tight inline fixture row
@@ -267,42 +334,32 @@ window.EFOOTBALL_SCAN = (function () {
     }
     var uploadedMsg = '📎 Image uploaded: ' + file.name + ' (' + fmtSize(file.size) + ')';
     var area = null;
-    var thumbDataUrl = null;
+    var thumbUrl = null;
+    if (form.previewObjectUrl && window.URL && URL.revokeObjectURL) {
+      URL.revokeObjectURL(form.previewObjectUrl);
+      form.previewObjectUrl = null;
+    }
     if (widget) {
-      setStatus(widget, uploadedMsg);
+      setStatus(widget, uploadedMsg + ' — loading OCR engine…');
       area = form.querySelector('.scan-result-area');
       if (!area) {
         area = document.createElement('div');
         area.className = 'scan-result-area';
         widget.insertAdjacentElement('afterend', area);
       }
-      // Immediate thumbnail, so you can visually confirm it's the right
-      // screenshot even before OCR has run on it. Re-shown after OCR
-      // finishes too (renderPreview re-includes it) so it doesn't vanish.
-      area.innerHTML = '<div class="scan-preview"><span class="muted" style="font-size:.78rem">Loading preview…</span></div>';
+      if (window.URL && URL.createObjectURL) {
+        thumbUrl = URL.createObjectURL(file);
+        form.previewObjectUrl = thumbUrl;
+        var previewBox = document.createElement('div');
+        previewBox.className = 'scan-preview';
+        previewBox.appendChild(createThumb(thumbUrl));
+        area.replaceChildren(previewBox);
+      }
     } else {
-      setCompactStatus(label, uploadedMsg);
+      setCompactStatus(label, 'Reading screenshot…');
     }
 
-    var thumbReady = new Promise(function (resolve) {
-      var reader = new FileReader();
-      reader.onload = function () {
-        thumbDataUrl = reader.result;
-        if (area && form.activeScan === scan) {
-          area.innerHTML = '<div class="scan-preview"><img src="' + thumbDataUrl +
-            '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block"></div>';
-        }
-        resolve();
-      };
-      reader.onerror = function () { resolve(); }; // non-fatal: just skip the thumbnail
-      reader.readAsDataURL(file);
-    });
-
-    // --- Step 2: hand off to OCR (once the thumbnail's started loading).
-    if (widget) setStatus(widget, uploadedMsg + ' — loading OCR engine…');
-    else setCompactStatus(label, 'Reading screenshot…');
-
-    thumbReady.then(function () { return runOCR(file); })
+    runOCR(file)
       .then(function (result) {
         if (form.activeScan !== scan) return;
         var rawText = (result && result.data && result.data.text) || '';
@@ -327,7 +384,7 @@ window.EFOOTBALL_SCAN = (function () {
 
         if (widget) {
           setStatus(widget, uploadedMsg + ' — ' + (ok ? '✅ score auto-filled, please double-check it!' : '⚠️ could not read a score - enter it manually.'));
-          renderPreview(area, parsed.stats, rawText, ok, thumbDataUrl);
+          renderPreview(area, parsed.stats, rawText, ok, thumbUrl);
         } else if (label) {
           setCompactStatus(label, ok ? 'Score read OK' : 'Could not read score');
         }
@@ -337,16 +394,20 @@ window.EFOOTBALL_SCAN = (function () {
         var msg = err && err.message ? err.message : 'unknown error';
         if (widget) {
           setStatus(widget, uploadedMsg + ' — ⚠️ scan failed (' + msg + '). Enter the score manually.');
-          if (area && form.activeScan === scan) {
-            area.innerHTML = '<div class="scan-preview">' +
-              (thumbDataUrl ? '<img src="' + thumbDataUrl + '" alt="Uploaded screenshot preview" style="max-width:160px;max-height:90px;border-radius:6px;display:block;margin-bottom:8px">' : '') +
-              '<span class="warn" style="font-size:.78rem">OCR step failed: ' + escapeHtml(msg) + '</span></div>';
-          }
+          renderErrorPreview(area, thumbUrl, msg);
         } else if (label) {
           setCompactStatus(label, 'Scan failed: ' + msg);
         }
         console.error('EFOOTBALL_SCAN failed:', err);
       });
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('change', function (event) {
+      if (event.target && event.target.matches && event.target.matches('input[data-scan]')) {
+        handle(event.target);
+      }
+    });
   }
 
   return { handle: handle, parseRecognition: parseRecognition };

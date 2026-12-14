@@ -1,13 +1,10 @@
-{% macro round_title(count) -%}
-  {{ {2:'Final', 4:'Semi-finals', 8:'Quarter-finals'}.get(count, 'Round of ' ~ count) }}
-{%- endmacro %}
 <h2 id="bracket">Knockout draw</h2>
 {% if not locked %}<p class="muted">The draw updates as teams enter. The first score submission locks the teams.</p>{% endif %}
 {% if change and change.match_id %}<button type="button" class="secondary small" id="replay-draw" hidden>Replay draw</button>{% endif %}
 <div class="cup-scroll" tabindex="0" role="region" aria-label="Knockout bracket">
   <div class="cup-tree" data-current="{{ stage }}">
     {% for games in cup_rounds %}
-      {% set bye = byes.get(loop.index) %}
+      {% set bye = byes.get(games[0].stage) %}
       <section class="cup-column">
         <h3>{{ round_title(games|length * 2 + (1 if bye else 0)) }}</h3>
         {% for f in games %}

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ t['name'] }}{% endblock %}
  {% block scripts %}
-  {% if t.status == 'ongoing' and (role == 'owner' or t.result_mode != 'admin') %}<script src="{{ url_for('static', filename='scanner.js') }}" defer></script>{% endif %}
+  {% if t.status == 'ongoing' and (role == 'owner' or t.result_mode != 'admin') %}<script src="{{ asset_url('scanner.js') }}" defer></script>{% endif %}
 {% endblock %}
 {% block content %}
 <a class="back" href="{{ url_for('index') }}">← My leagues</a>
@@ -20,7 +20,7 @@
         <button type="button" class="secondary" data-copy="invite-code">Copy</button>
       </div>
       <p id="copy-status" class="muted" role="status"></p>
-      <form method="post" action="{{ url_for('rotate_invite', tid=t['id']) }}" onsubmit="return confirm('Replace the current join code? Existing members keep access.')">
+      <form method="post" action="{{ url_for('rotate_invite', tid=t['id']) }}" data-confirm="Replace the current join code? Existing members keep access.">
         {{ csrf_field() }}
         <button type="submit" class="secondary small">Replace code</button>
       </form>
@@ -86,12 +86,18 @@
             <button type="submit" class="secondary small">Assign manager</button>
           </form>
         {% endif %}
+        {% if not locked %}
         <form class="roster-row" method="post" action="{{ url_for('remove_team', tid=t.id, team_id=team.id) }}"
-              onsubmit="return confirm('Remove this team and revoke its manager’s access? Past results still count.')">
+              data-confirm="Remove this team and revoke its manager’s access? Past results still count.">
           {{ csrf_field() }}
           <strong>{{ team.name }}{% if team.manager_id %} · {{ members.get(team.manager_id, '') }}{% endif %}</strong>
-          {% if not locked %}<button class="danger small" type="submit" aria-label="Remove {{ team.name }}">Remove</button>{% endif %}
+          <button class="danger small" type="submit" aria-label="Remove {{ team.name }}">Remove</button>
         </form>
+        {% else %}
+        <div class="roster-row">
+          <strong>{{ team.name }}{% if team.manager_id %} · {{ members.get(team.manager_id, '') }}{% endif %}</strong>
+        </div>
+        {% endif %}
       {% endfor %}
     </details>
   {% endif %}
@@ -99,7 +105,7 @@
 {% endif %}
 
 {% if change or featured %}
-<section class="board {{ 'updated' if change }}" aria-label="Match scoreboard" role="status">
+<section class="board {{ 'updated' if change }}" aria-label="Match scoreboard"{% if change %} role="status"{% endif %}>
   {% if featured and (not change or change.action != 'deleted') %}
   <button type="button" class="replay" hidden>Replay</button>
   {% endif %}
@@ -122,9 +128,9 @@
 {% if t.format != 'cup' %}
 <h2 id="standings">Standings</h2>
 {% if t.format == 'playoff' %}
-  <p>Top {{ t.qualifiers }} advance to knockouts. {% if not stage %}Complete all league fixtures before the admin starts the draw.{% endif %}</p>
+  <p>Top {{ t.qualifiers }} advance to knockouts. {% if not stage %}{% if table|length < t.qualifiers %}Add at least {{ t.qualifiers }} teams (or adjust the qualifier limit in settings) before starting knockouts.{% else %}Complete all league fixtures before the admin starts the draw.{% endif %}{% endif %}</p>
   {% if ready and role == 'owner' %}
-    <form method="post" action="{{ url_for('start_playoffs', tid=t.id) }}" onsubmit="return confirm('Lock the standings and start the knockout draw?')">
+    <form method="post" action="{{ url_for('start_playoffs', tid=t.id) }}" data-confirm="Lock the standings and start the knockout draw?">
       {{ csrf_field() }}<button type="submit">Start knockouts · Top {{ t.qualifiers }}</button>
     </form>
   {% endif %}
@@ -169,7 +175,7 @@
           {{ csrf_field() }}
   <div class="scan-widget">
     <label class="scan-btn">&#128247; Scan match screenshot
-      <input type="file" accept="image/*" aria-label="Scan match screenshot" onchange="EFOOTBALL_SCAN.handle(this)">
+      <input type="file" accept="image/*" aria-label="Scan match screenshot" data-scan>
     </label>
     <span class="muted" style="font-size:.78rem">Upload an eFootball result screen to auto-fill the score (and stats, if readable) below &mdash; always double-check the numbers before saving.</span>
   </div>
@@ -227,12 +233,12 @@
     {% if role == "owner" and t.status == "ongoing" and teams|length >= 2 and not locked %}
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <form method="post" action="{{ url_for('generate_fixtures', tid=t['id']) }}"
-            {% if fixtures_total %}onsubmit="return confirm('Regenerate fixtures? Unplayed fixtures will be reshuffled; played results are kept.')"{% endif %}>
+            {% if fixtures_total %}data-confirm="Regenerate fixtures? Unplayed fixtures will be reshuffled; played results are kept."{% endif %}>
           {{ csrf_field() }}
         <button type="submit">{% if fixtures_total %}Regenerate{% else %}Generate fixtures{% endif %}</button></form>
       {% if fixtures_total and t.format == "league" %}
       <form method="post" action="{{ url_for('clear_fixtures', tid=t['id']) }}"
-            onsubmit="return confirm('Clear fixtures and pending submissions? Played results are kept.')">
+            data-confirm="Clear fixtures and pending submissions? Played results are kept.">
           {{ csrf_field() }}
         <button class="secondary" type="submit">Clear</button></form>
       {% endif %}
@@ -245,7 +251,7 @@
   {% if stage %}<p class="muted">Knockouts need a winner. Include penalty shootout goals if tied. Earlier rounds lock when the next round is drawn.</p>{% endif %}
   {% for round_no, fx in rounds %}
   <div style="margin-top:16px">
-    <div class="fx-round">{% if fx[0].stage %}Knockout {{ fx[0].stage }}{% else %}Round {{ round_no }}{% endif %}</div>
+    <div class="fx-round">{% if fx[0].stage %}{{ round_title(fx|length * 2 + (1 if fx[0].stage in byes else 0)) }}{% else %}Round {{ round_no }}{% endif %}</div>
     {% if fx[0].stage in byes %}<p class="bye">{{ byes[fx[0].stage] }} advances by lucky draw</p>{% endif %}
     {% for f in fx %}
     <div id="fixture-{{ f.id }}" class="fx {{ 'done' if f['match_id'] else '' }}">
@@ -253,7 +259,7 @@
       {% if f['match_id'] %}
         <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
         <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
-        <span class="badge completed" style="background:#12301f;color:#9be6b8">Played</span>
+        <span class="badge played">Played</span>
       {% elif role == "owner" and t.status == "ongoing" and not f.proposal_id %}
         <form method="post" action="{{ url_for('fixture_result', fid=f['id']) }}" id="fx{{ f['id'] }}">
           {{ csrf_field() }}
@@ -261,7 +267,7 @@
           <span class="vs">-</span>
           <input type="number" name="away_goals" min="0" max="99" value="0" required aria-label="Away goals">
           <label class="fx-scan" title="Scan screenshot to auto-fill this score">&#128247;
-            <input type="file" accept="image/*" aria-label="Scan match screenshot" onchange="EFOOTBALL_SCAN.handle(this)">
+            <input type="file" accept="image/*" aria-label="Scan match screenshot" data-scan>
           </label>
         </form>
         <span>{{ f['away_name'] }}{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ 100 - f['ph'] }}%</span>{% endif %}</span>
@@ -292,7 +298,7 @@
           </div>
           <div class="actions">
             <label class="fx-scan">Scan screenshot
-              <input type="file" accept="image/*" onchange="EFOOTBALL_SCAN.handle(this)">
+              <input type="file" accept="image/*" data-scan>
             </label>
             <button type="submit">Send for approval</button>
           </div>
@@ -368,7 +374,7 @@
               </form>
             </details>
             <form method="post" action="{{ url_for('delete_match', mid=m['id']) }}"
-                  onsubmit="return confirm('Delete this result?')">
+                  data-confirm="Delete this result?">
           {{ csrf_field() }}
               <button class="danger small" type="submit">Delete</button>
             </form>
@@ -412,7 +418,7 @@
   {% if t['status'] == 'ongoing' %}
   {% if t.format == 'league' or champion %}
   <form method="post" action="{{ url_for('finish_tournament', tid=t['id']) }}"
-        onsubmit="return confirm('Finish the tournament and save the champion and top scoring team?')">
+        data-confirm="Finish the tournament and save the champion and top scoring team?">
           {{ csrf_field() }}
     <button type="submit">&#127942; Finish league</button></form>
   {% endif %}

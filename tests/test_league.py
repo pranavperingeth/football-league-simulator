@@ -28,6 +28,7 @@ class LeagueTest(unittest.TestCase):
             session.update(user_id=uid, _csrf='token')
         response = self.client.post(path, data=dict(_csrf='token', **fields), follow_redirects=True)
         self.assertEqual(response.status_code, status, response.get_data(as_text=True)[-500:])
+        return response
 
     def test_registration_and_results(self):
         self.post(1, '/tournament/new', name='Five', max_members=3, max_teams=3)
@@ -212,3 +213,129 @@ class LeagueTest(unittest.TestCase):
         before = os.path.getsize(app.DB_PATH)
         self.post(1, '/tournament/1/delete', confirm=1)
         self.assertLess(os.path.getsize(app.DB_PATH), before)
+
+    def test_eight_team_playoff_seeding_and_adjustable_qualifiers(self):
+        # Playoff league with fewer teams than qualifiers can adjust qualifiers before starting knockouts.
+        self.post(1, '/tournament/new', name='Small', teams='X,Y,Z', format='playoff', qualifiers=4, max_teams=6)
+        self.play_round(0)
+        self.post(1, '/tournament/1/playoffs', 409)
+        self.post(1, '/tournament/1/limits', max_teams=6, qualifiers=2)
+        self.assertEqual(self.db.execute('SELECT qualifiers FROM tournaments WHERE id=1').fetchone()[0], 2)
+        self.post(1, '/tournament/1/playoffs')
+        # Once knockouts begin, qualifiers cannot be changed.
+        self.post(1, '/tournament/1/limits', max_teams=6, qualifiers=4)
+        self.assertEqual(self.db.execute('SELECT qualifiers FROM tournaments WHERE id=1').fetchone()[0], 2)
+
+        # 8-team bracket keeps #1 and #2 on opposite halves so they meet in the Final.
+        self.post(1, '/tournament/new', name='Eight', teams='T1,T2,T3,T4,T5,T6,T7,T8',
+                  format='playoff', qualifiers=8, max_teams=8)
+        teams = {name: tid for tid, name in self.db.execute('SELECT id, name FROM teams WHERE tournament_id=2')}
+        order = {teams[f'T{i}']: i for i in range(1, 9)}
+        for fid, home, away in self.db.execute(
+            'SELECT id, home_id, away_id FROM fixtures WHERE tournament_id=2'
+        ).fetchall():
+            hg, ag = (2, 0) if order[home] < order[away] else (0, 2)
+            self.post(1, f'/fixture/{fid}/result', home_goals=hg, away_goals=ag)
+        self.post(1, '/tournament/2/playoffs')
+        qf = self.db.execute(
+            'SELECT home_id, away_id FROM fixtures WHERE tournament_id=2 AND stage=1 ORDER BY id'
+        ).fetchall()
+        self.assertEqual([(order[h], order[a]) for h, a in qf], [(1, 8), (4, 5), (2, 7), (3, 6)])
+        for fid, in self.db.execute(
+            'SELECT id FROM fixtures WHERE tournament_id=2 AND stage=1 ORDER BY id'
+        ).fetchall():
+            self.post(1, f'/fixture/{fid}/result', home_goals=2, away_goals=0)
+        sf = self.db.execute(
+            'SELECT home_id, away_id FROM fixtures WHERE tournament_id=2 AND stage=2 ORDER BY id'
+        ).fetchall()
+        self.assertEqual([(order[h], order[a]) for h, a in sf], [(1, 4), (2, 3)])
+        for fid, in self.db.execute(
+            'SELECT id FROM fixtures WHERE tournament_id=2 AND stage=2 ORDER BY id'
+        ).fetchall():
+            self.post(1, f'/fixture/{fid}/result', home_goals=2, away_goals=0)
+        final = self.db.execute(
+            'SELECT home_id, away_id FROM fixtures WHERE tournament_id=2 AND stage=3 ORDER BY id'
+        ).fetchall()
+        self.assertEqual([(order[h], order[a]) for h, a in final], [(1, 2)])
+        page = self.owner_page('/tournament/2')
+        self.assertIn(b'Quarter-finals', page)
+        self.assertIn(b'Semi-finals', page)
+        self.assertIn(b'Final', page)
+
+    def test_knockout_validation_order_and_edit_draw(self):
+        self.post(1, '/tournament/new', name='Final Only', teams='Alpha,Beta', format='cup')
+        fid, = self.db.execute('SELECT id FROM fixtures').fetchone()
+        resp = self.post(1, f'/fixture/{fid}/result', home_goals='', away_goals='')
+        body = resp.get_data(as_text=True)
+        self.assertIn('role="alert">Goals must be whole numbers between 0 and 99.<', body)
+        self.assertNotIn('role="alert">Knockouts need a winner.', body)
+        self.post(1, f'/fixture/{fid}/result', home_goals=2, away_goals=1)
+        mid, = self.db.execute('SELECT id FROM matches').fetchone()
+        edit_resp = self.post(1, f'/match/{mid}/edit', home_goals=1, away_goals=1)
+        self.assertIn('role="alert">Knockouts need a winner.', edit_resp.get_data(as_text=True))
+        self.assertEqual(self.db.execute('SELECT home_goals, away_goals FROM matches WHERE id=?', (mid,)).fetchone(),
+                         (2, 1))
+
+    def test_hall_of_fame_tiebreaker_and_user_isolation(self):
+        self.post(1, '/tournament/new', name='Public1', teams='Zebra,Alpha')
+        fid1, = self.db.execute('SELECT id FROM fixtures WHERE tournament_id=1').fetchone()
+        self.post(1, f'/fixture/{fid1}/result', home_goals=3, away_goals=3)
+        self.post(2, '/tournament/new', name='Private2', teams='SecretFC,HiddenFC')
+        fid2, = self.db.execute('SELECT id FROM fixtures WHERE tournament_id=2').fetchone()
+        self.post(2, f'/fixture/{fid2}/result', home_goals=10, away_goals=0)
+        hall = self.owner_page('/hall-of-fame').decode()
+        self.assertNotIn('SecretFC', hall)
+        self.assertIn('Most goals all-time', hall)
+        idx = hall.index('Most goals all-time')
+        self.assertIn('Alpha', hall[idx:idx + 140])
+        h2h = self.owner_page('/head-to-head?a=alpha&b=zebra').decode()
+        self.assertNotIn('SecretFC', h2h)
+        self.assertIn('1 meeting', h2h)
+        self.assertIn('3 goals', h2h)
+
+    def test_auth_csrf_and_login_rate_limiting(self):
+        # Missing CSRF token is rejected with 400.
+        self.assertEqual(self.client.post('/logout').status_code, 400)
+        with self.client.session_transaction() as session:
+            session['_csrf'] = 'tok'
+        resp = self.client.post('/register', data=dict(
+            _csrf='tok', name='Alice', email='alice@example.org', password='correct-horse-battery'
+        ), follow_redirects=True)
+        self.assertEqual(resp.status_code, 200)
+        # Successful logins do not exhaust the failed-attempt rate limit.
+        for _ in range(16):
+            with self.client.session_transaction() as session:
+                session.clear()
+                session['_csrf'] = 'tok'
+            login_resp = self.client.post('/login', data=dict(
+                _csrf='tok', email='alice@example.org', password='correct-horse-battery'
+            ))
+            self.assertEqual(login_resp.status_code, 302)
+        # 15 failed attempts are allowed; the 16th is rate-limited with 429.
+        for attempt in range(16):
+            with self.client.session_transaction() as session:
+                session.clear()
+                session['_csrf'] = 'tok'
+            fail_resp = self.client.post('/login', data=dict(
+                _csrf='tok', email='alice@example.org', password='wrong-password-123'
+            ))
+            self.assertEqual(fail_resp.status_code, 429 if attempt == 15 else 400)
+
+    def test_delete_match_respects_cleared_fixtures_and_sanitize_stats(self):
+        self.post(1, '/tournament/new', name='Manual', teams='North,South')
+        self.post(1, '/tournament/1/fixtures/clear')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM fixtures').fetchone()[0], 0)
+        teams = [r[0] for r in self.db.execute('SELECT id FROM teams ORDER BY id')]
+        self.post(1, '/tournament/1/match', home_id=teams[0], away_id=teams[1],
+                  home_goals=2, away_goals=1, stats_json='{"passes":[250,180],"unknown":[1,2]}')
+        mid, stats = self.db.execute('SELECT id, stats_json FROM matches').fetchone()
+        self.assertEqual(stats, '{"passes": [250.0, 180.0]}')
+        self.post(1, f'/match/{mid}/delete')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM fixtures').fetchone()[0], 0)
+        self.assertIsNone(app.sanitize_stats('{"possession":["NaN",50]}'))
+        self.assertIsNone(app.sanitize_stats('{"possession":["Infinity",50]}'))
+        self.assertIsNone(app.sanitize_stats('{"shots":[-1,5]}'))
+        self.assertIsNone(app.sanitize_stats('{"passes":[1000,50]}'))
+        self.assertIsNone(app.sanitize_stats('not-json'))
+        indexes = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        self.assertTrue({'matches_by_league', 'fixtures_by_league', 'fixtures_by_match'}.issubset(indexes))

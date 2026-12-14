@@ -2,7 +2,7 @@
 {% block title %}Page unavailable{% endblock %}
 {% block content %}
 <section class="form-page">
-  <h1>{{ 'Access denied' if status == 403 else 'Page unavailable' }}</h1>
+  <h1>{{ 'Access denied' if status == 403 else 'Action could not be completed' if status == 409 else 'Page unavailable' }}</h1>
   <p class="sub">{{ message }}</p>
   <a class="btn" href="{{ url_for('index') }}">Return home</a>
 </section>
