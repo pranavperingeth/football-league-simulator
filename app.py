@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from functools import wraps
 from time import time
 from urllib.parse import urlsplit
+from xml.sax.saxutils import escape as xml_escape
 
 import click
 
@@ -251,7 +252,9 @@ def load_session():
 
 @app.after_request
 def response_headers(response):
-    if request.endpoint != "static":
+    if request.endpoint in ("robots_txt", "sitemap_xml", "google_verification_file"):
+        response.headers["Cache-Control"] = "public, max-age=3600"
+    elif request.endpoint != "static":
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
@@ -259,6 +262,15 @@ def response_headers(response):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+def public_base_url():
+    configured = os.environ.get("SITE_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    if app.config["PYTHONANYWHERE"]:
+        return f"https://{request.host}"
+    return request.url_root.rstrip("/")
 
 
 _asset_versions = {}
@@ -284,6 +296,8 @@ def inject_globals():
         "google_enabled": google_client is not None,
         "asset_url": asset_url,
         "round_title": round_title,
+        "public_base_url": public_base_url,
+        "google_site_verification": os.environ.get("GOOGLE_SITE_VERIFICATION", "").strip(),
     }
 
 
@@ -936,6 +950,52 @@ def set_password(email, password):
 # ----------------------------------------------------------------------------
 # Pages
 # ----------------------------------------------------------------------------
+@app.get("/googled53d6ddd03338920.html")
+def google_verification_file():
+    return app.response_class(
+        "google-site-verification: googled53d6ddd03338920.html",
+        mimetype="text/html",
+    )
+
+
+@app.get("/robots.txt")
+def robots_txt():
+    base = public_base_url()
+    body = "\n".join([
+        "User-agent: *",
+        "Allow: /",
+        "Disallow: /login",
+        "Disallow: /register",
+        "Disallow: /auth/",
+        "Disallow: /join",
+        "Disallow: /tournament/",
+        "Disallow: /fixture/",
+        "Disallow: /proposal/",
+        "Disallow: /match/",
+        "Disallow: /hall-of-fame",
+        "Disallow: /head-to-head",
+        f"Sitemap: {base}/sitemap.xml",
+        "",
+    ])
+    return app.response_class(body, mimetype="text/plain")
+
+
+@app.get("/sitemap.xml")
+def sitemap_xml():
+    base = xml_escape(public_base_url())
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        "  <url>\n"
+        f"    <loc>{base}/</loc>\n"
+        "    <changefreq>weekly</changefreq>\n"
+        "    <priority>1.0</priority>\n"
+        "  </url>\n"
+        "</urlset>\n"
+    )
+    return app.response_class(body, mimetype="application/xml")
+
+
 @app.route("/")
 def index():
     if not g.user:

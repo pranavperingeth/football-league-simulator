@@ -1,5 +1,7 @@
 # Gaffer · eFootball League Manager
 
+**Live app:** [leaguesim.pythonanywhere.com](https://leaguesim.pythonanywhere.com)
+
 Gaffer uses Flask, Jinja, SQLite, and plain CSS and JavaScript. Each account has a dashboard for the leagues it owns or joins. Create a league with optional starting teams and separate limits for teams and members, then open **Invite players** on the league page to copy its join code. Friends can sign in, choose **Join with a code**, and enter the code to add that league to their dashboard.
 
 Owners manage fixtures, add and correct results, and finish or reopen leagues. Members can register one team when joining or later on the league page. Owners can remove a team and revoke its manager’s access under **Teams, limits & result permissions**. Completed fixtures stay in their original rounds and opponents keep earned points. Only upcoming fixtures are redrawn. Replacing a join code disables the old code and keeps current members enrolled. The Hall of Fame and Head to Head only use leagues the signed-in account can access.
@@ -25,6 +27,8 @@ Open `http://127.0.0.1:8080` and create an account. Sign in with email and passw
 | `SECRET_KEY` | Random session-signing secret. Set a stable value to keep sessions across restarts. Local runs without a key generate one in memory. |
 | `EFOOTBALL_SECURE_COOKIES` | Set to `1` for HTTPS deployments. Requires a `SECRET_KEY` of at least 32 characters. |
 | `EFOOTBALL_PYTHONANYWHERE` | Set to `1` only behind the PythonAnywhere load balancer, which sets the [client IP header](https://help.pythonanywhere.com/pages/WebAppClientIPAddresses/). |
+| `SITE_URL` | Optional canonical site origin (e.g. `https://leaguesim.pythonanywhere.com`) used in `robots.txt`, `sitemap.xml`, and SEO tags. |
+| `GOOGLE_SITE_VERIFICATION` | Optional Google Search Console HTML verification token rendered in `<meta name="google-site-verification">`. |
 | `PORT` | Local development port. Defaults to `8080`. |
 
 ## Activate a passwordless account

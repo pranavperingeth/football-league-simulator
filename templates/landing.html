@@ -1,5 +1,38 @@
 {% extends "base.html" %}
-{% block title %}Your eFootball leagues{% endblock %}
+{% block title %}Free eFootball League & Tournament Manager{% endblock %}
+{% block robots %}<meta name="robots" content="index, follow">{% endblock %}
+{% block head %}
+  {% set site = public_base_url() %}
+  {% set desc = "Create private eFootball leagues, knockout cups, and seeded playoff tournaments with friends. Track standings, fixtures, Elo win odds, head-to-head rivalries, and scan match screenshots automatically." %}
+  <meta name="description" content="{{ desc }}">
+  <link rel="canonical" href="{{ site }}/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Gaffer">
+  <meta property="og:title" content="Gaffer · Free eFootball League &amp; Tournament Manager">
+  <meta property="og:description" content="{{ desc }}">
+  <meta property="og:url" content="{{ site }}/">
+  <meta property="og:image" content="{{ site }}{{ asset_url('stadium.webp') }}">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Gaffer · Free eFootball League &amp; Tournament Manager">
+  <meta name="twitter:description" content="{{ desc }}">
+  <meta name="twitter:image" content="{{ site }}{{ asset_url('stadium.webp') }}">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "Gaffer — eFootball League Manager",
+    "url": {{ (site ~ '/')|tojson }},
+    "applicationCategory": "SportsApplication",
+    "operatingSystem": "Any",
+    "description": {{ desc|tojson }},
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+{% endblock %}
 {% block scripts %}
   <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9520080288992231"
           crossorigin="anonymous"></script>
@@ -9,11 +42,55 @@
   <span class="ticket" aria-hidden="true">★ MATCH DAY ★</span>
   <div class="hero-content">
     <h1>Your league.<br>Your bragging rights.</h1>
-    <p>Run your eFootball league with friends. Keep every score, settle rivalries and crown a champion.</p>
+    <p>Run your eFootball league or knockout tournament with friends. Keep every score, settle rivalries and crown a champion.</p>
     <div class="actions">
       <a class="btn" href="{{ url_for('register') }}">Create an account <span aria-hidden="true">↗</span></a>
       <a class="btn secondary" href="{{ url_for('login') }}">Sign in</a>
     </div>
   </div>
+</section>
+
+<section class="landing-section" aria-labelledby="features-heading">
+  <h2 id="features-heading">Built for private eFootball leagues &amp; tournaments</h2>
+  <p class="sub">Everything your group needs to run a season without spreadsheets.</p>
+  <div class="grid cols4">
+    <article class="card feature-card">
+      <h3>Leagues, cups &amp; playoffs</h3>
+      <p>Run round-robin eFootball league tables, straight knockout brackets with automatic byes, or league seasons with seeded playoffs.</p>
+    </article>
+    <article class="card feature-card">
+      <h3>Screenshot score scanner</h3>
+      <p>Upload an eFootball match result screenshot to auto-fill goals and match stats right in your browser, with full manual editing.</p>
+    </article>
+    <article class="card feature-card">
+      <h3>Elo odds &amp; Head-to-Head</h3>
+      <p>See live Elo win probabilities before kick-off, compare Head-to-Head records across seasons, and celebrate winners in your Hall of Fame.</p>
+    </article>
+    <article class="card feature-card">
+      <h3>Invite codes &amp; approvals</h3>
+      <p>Share a private join code so friends can register their own team, submit fixture scores for admin review, and track live standings.</p>
+    </article>
+  </div>
+</section>
+
+<section class="landing-section" aria-labelledby="how-heading">
+  <h2 id="how-heading">Start your season in under a minute</h2>
+  <ol class="steps-grid">
+    <li class="card step-card">
+      <span class="step-num" aria-hidden="true">1</span>
+      <h3>Pick your format</h3>
+      <p>Create a league, knockout cup, or league + playoff tournament and set your team limit and result permissions.</p>
+    </li>
+    <li class="card step-card">
+      <span class="step-num" aria-hidden="true">2</span>
+      <h3>Invite your friends</h3>
+      <p>Copy your 10-character join code to your group chat. Fixtures generate automatically as teams enter.</p>
+    </li>
+    <li class="card step-card">
+      <span class="step-num" aria-hidden="true">3</span>
+      <h3>Log scores &amp; crown a champion</h3>
+      <p>Enter results manually or scan eFootball screenshots to update the table, bracket, awards, and all-time records.</p>
+    </li>
+  </ol>
 </section>
 {% endblock %}

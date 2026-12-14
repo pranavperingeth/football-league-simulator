@@ -339,3 +339,30 @@ class LeagueTest(unittest.TestCase):
         self.assertIsNone(app.sanitize_stats('not-json'))
         indexes = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertTrue({'matches_by_league', 'fixtures_by_league', 'fixtures_by_match'}.issubset(indexes))
+
+    def test_seo_routes_and_metadata(self):
+        with patch.dict(os.environ, SITE_URL='https://leaguesim.pythonanywhere.com',
+                        GOOGLE_SITE_VERIFICATION='verify-token-123'):
+            robots = self.client.get('/robots.txt')
+            self.assertEqual(robots.status_code, 200)
+            self.assertIn('Sitemap: https://leaguesim.pythonanywhere.com/sitemap.xml', robots.get_data(as_text=True))
+            self.assertIn('Disallow: /tournament/', robots.get_data(as_text=True))
+
+            sitemap = self.client.get('/sitemap.xml')
+            self.assertEqual(sitemap.status_code, 200)
+            self.assertIn('<loc>https://leaguesim.pythonanywhere.com/</loc>', sitemap.get_data(as_text=True))
+
+            verify = self.client.get('/googled53d6ddd03338920.html')
+            self.assertEqual(verify.status_code, 200)
+            self.assertEqual(verify.get_data(as_text=True), 'google-site-verification: googled53d6ddd03338920.html')
+
+            landing = self.client.get('/').get_data(as_text=True)
+            self.assertIn('<meta name="robots" content="index, follow">', landing)
+            self.assertIn('<link rel="canonical" href="https://leaguesim.pythonanywhere.com/">', landing)
+            self.assertIn('<meta name="google-site-verification" content="verify-token-123">', landing)
+            self.assertIn('"@type": "WebApplication"', landing)
+
+            login_page = self.client.get('/login').get_data(as_text=True)
+            self.assertIn('<meta name="robots" content="noindex, nofollow">', login_page)
+            dash = self.owner_page('/').decode()
+            self.assertIn('<meta name="robots" content="noindex, nofollow">', dash)
