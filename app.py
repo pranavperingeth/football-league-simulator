@@ -1005,6 +1005,42 @@ def create_tournament():
     return redirect(url_for("tournament", tid=tid))
 
 
+def standings_order(db, tid):
+    table, _ = compute_table(db, tid)
+    return [row["id"] for row in table]
+
+
+def finish_result_change(db, tid, previous, action, match_id=None):
+    db.commit()
+    session["table_change"] = {
+        "tid": tid, "previous": previous, "action": action, "match_id": match_id,
+    }
+
+
+def table_quote(change, table, match):
+    if change["action"] == "deleted":
+        return "Chalk it off. Even the table gets a second chance."
+    if not match:
+        return "New numbers on the board. Time to check the group chat."
+    if change["action"] == "corrected" and match["home_goals"] == match["away_goals"]:
+        return "The replay’s in. A point apiece, and the argument starts again."
+    leader = table[0]
+    if leader["move"] > 0:
+        return f"{leader['name']} take the top spot. Screenshot it before the next kick-off."
+    climber = max(table, key=lambda row: row["move"])
+    if climber["move"] > 0:
+        return f"{climber['name']} climb to No. {climber['pos']}. Mind the gap."
+    home, away = match["home_goals"], match["away_goals"]
+    if home == away:
+        return "A point each. Both sides will tell you they deserved three." if home else "Two clean sheets. A tough day for the highlights reel."
+    winner = match["home_name"] if home > away else match["away_name"]
+    if abs(home - away) >= 4:
+        return f"{winner} ran away with it. Someone check the keeper’s group chat."
+    if min(home, away) == 0:
+        return f"{winner} shut the door and kept the key."
+    return f"Three points for {winner}. The post-match analysis can wait."
+
+
 @app.route("/tournament/<int:tid>")
 @login_required
 def tournament(tid):
@@ -1012,11 +1048,16 @@ def tournament(tid):
     db.execute("BEGIN")
     t = get_tournament(db, tid)
     table, match_count = compute_table(db, tid)
-    # position arrows: compare with the table before the latest result
-    prev_table, _n = compute_table(db, tid, skip_last=True)
-    prev_pos = {r["id"]: r["pos"] for r in prev_table}
-    for r in table:
-        r["move"] = prev_pos[r["id"]] - r["pos"] if match_count >= 2 else 0
+    change = session.get("table_change")
+    if change and change["tid"] == tid:
+        session.pop("table_change")
+        prev_pos = {team: i for i, team in enumerate(change["previous"], 1)}
+    else:
+        change = None
+        prev_table, _ = compute_table(db, tid, skip_last=True)
+        prev_pos = {row["id"]: row["pos"] for row in prev_table} if match_count >= 2 else {}
+    for row in table:
+        row["move"] = prev_pos.get(row["id"], row["pos"]) - row["pos"]
     teams_sorted = sorted(table, key=lambda r: r["name"].lower())
     matches = db.execute(
         """SELECT m.*, h.name AS home_name, a.name AS away_name
@@ -1065,6 +1106,10 @@ def tournament(tid):
         return dict(m, tag=match_tag(m["home_goals"], m["away_goals"]), stats=stats)
 
     matches = [_with_extras(m) for m in matches]
+    featured = matches[0] if matches else None
+    if change and change["match_id"]:
+        featured = next((m for m in matches if m["id"] == change["match_id"]), None)
+    quote = table_quote(change, table, featured) if change else None
     invite = None
     if t["role"] == "owner":
         invite = db.execute("SELECT code FROM league_invites WHERE tournament_id = ?", (tid,)).fetchone()
@@ -1072,7 +1117,7 @@ def tournament(tid):
         "SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)
     ).fetchone()[0]
     return render_template(
-        "tournament.html", t=t, table=table, teams=teams_sorted, matches=matches,
+        "tournament.html", t=t, featured=featured, quote=quote, change=change, table=table, teams=teams_sorted, matches=matches,
         match_count=match_count, scorers=scorers, best_defence=best_defence,
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
         fixtures_played=fixtures_played, title_race=title_race, awards=awards,
@@ -1110,6 +1155,7 @@ def add_match(tid):
         flash("Invalid teams for this tournament.", "error")
         return redirect(url_for("tournament", tid=tid))
     stats_json = sanitize_stats(request.form.get("stats_json"))
+    previous = standings_order(db, tid)
     cur = db.execute(
         """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at, stats_json)
            VALUES (?, ?, ?, ?, ?, ?, ?)""",
@@ -1124,8 +1170,7 @@ def add_match(tid):
                        ORDER BY round_no LIMIT 1)""",
         (cur.lastrowid, tid, home_id, away_id, away_id, home_id),
     )
-    db.commit()
-    flash("Result saved. Table updated.", "ok")
+    finish_result_change(db, tid, previous, "saved", cur.lastrowid)
     return redirect(url_for("tournament", tid=tid))
 
 
@@ -1186,14 +1231,14 @@ def fixture_result(fid):
             flash("Goals must be whole numbers between 0 and 99.", "error")
         else:
             stats_json = sanitize_stats(request.form.get("stats_json"))
+            previous = standings_order(db, tid)
             cur = db.execute(
                 """INSERT INTO matches (tournament_id, home_id, away_id, home_goals, away_goals, played_at, stats_json)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (tid, f["home_id"], f["away_id"], hg, ag, now_str(), stats_json),
             )
             db.execute("UPDATE fixtures SET match_id = ? WHERE id = ?", (cur.lastrowid, fid))
-            db.commit()
-            flash("Result saved. Table updated.", "ok")
+            finish_result_change(db, tid, previous, "saved", cur.lastrowid)
     return redirect(url_for("tournament", tid=tid))
 
 
@@ -1219,9 +1264,9 @@ def delete_match(mid):
     if t["status"] != "ongoing":
         flash("Reopen the tournament before deleting results.", "error")
     else:
+        previous = standings_order(db, t["id"])
         db.execute("DELETE FROM matches WHERE id = ?", (mid,))
-        db.commit()
-        flash("Result deleted. Table updated.", "ok")
+        finish_result_change(db, t["id"], previous, "deleted")
     return redirect(url_for("tournament", tid=t["id"]))
 
 
@@ -1246,12 +1291,12 @@ def edit_match(mid):
     stats_json = sanitize_stats(request.form.get("stats_json"))
     if stats_json is None:
         stats_json = m["stats_json"]  # keep existing stats if none resubmitted
+    previous = standings_order(db, t["id"])
     db.execute(
         "UPDATE matches SET home_goals = ?, away_goals = ?, stats_json = ? WHERE id = ?",
         (hg, ag, stats_json, mid),
     )
-    db.commit()
-    flash("Result corrected. Table updated.", "ok")
+    finish_result_change(db, t["id"], previous, "corrected", mid)
     return redirect(url_for("tournament", tid=t["id"]))
 
 

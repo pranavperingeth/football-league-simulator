@@ -43,6 +43,23 @@
 </div>
 {% endif %}
 
+{% if change or featured %}
+<section class="board {{ 'updated' if change }}" aria-label="Match scoreboard" role="status">
+  <div class="board-label">
+    {% if change %}Result {{ change.action }} · Table updated{% else %}Latest result{% endif %}
+  </div>
+  {% if featured %}
+  <div class="scoreline">
+    <strong>{{ featured.home_name }}</strong>
+    <span class="plate">{{ featured.home_goals }}</span>
+    <span aria-hidden="true">:</span>
+    <span class="plate">{{ featured.away_goals }}</span>
+    <strong>{{ featured.away_name }}</strong>
+  </div>
+  {% endif %}
+  {% if quote %}<blockquote>“{{ quote }}”</blockquote>{% endif %}
+</section>
+{% endif %}
 <h2 id="standings">Standings</h2>
 {% if title_race and t['status'] == 'ongoing' %}
 <div class="card race" style="margin-bottom:12px">
@@ -58,7 +75,7 @@
   </tr></thead>
   <tbody>
   {% for r in table %}
-    <tr class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
+    <tr {% if change %}data-move="{{ r.move }}"{% endif %} class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
       <td class="pos">{{ r['pos'] }}{% if r['move'] > 0 %}<span class="up" title="Up since last result">&#9650;{{ r['move'] }}</span>{% elif r['move'] < 0 %}<span class="down" title="Down since last result">&#9660;{{ -r['move'] }}</span>{% endif %}</td>
       <td class="team"><span class="shirt kit-{{ r.id % 5 }}" aria-hidden="true">{{ r.name[:1]|upper }}</span> <strong>{{ r['name'] }}</strong>
         {% if r['badge'] %}<span class="{{ 'flame' if r['badge'] == '🔥' else '' }}" title="{{ r['badge_tip'] }}">{{ r['badge'] }}</span>{% endif %}
@@ -74,7 +91,7 @@
 </table>
 </div>
 <p class="muted" style="font-size:.8rem">Win = 3 pts, draw = 1 pt. Ties are broken by goal difference, then goals scored.
-  &#128293; 3+ wins in a row &middot; &#129398; 3+ defeats in a row &middot; &#128737;&#65039; unbeaten in 5 &middot; &#9650;&#9660; movement since the last result.</p>
+  &#128293; 3+ wins in a row &middot; &#129398; 3+ defeats in a row &middot; &#128737;&#65039; unbeaten in 5 &middot; &#9650;&#9660; movement since the last update.</p>
 
 {% if role == "owner" and t['status'] == 'ongoing' %}
 <h2 id="add-result">Add a result</h2>

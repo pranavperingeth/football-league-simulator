@@ -126,3 +126,50 @@ tr.first .pos, .pts { color: var(--accent); font-weight: 900; }
   .league-card:hover .league-mark, tr:hover .shirt, .award:hover { transform: rotate(3deg) scale(1.07); }
   .btn:active { transform: translateY(2px); }
 }
+.board {
+  padding: 18px 14px;
+  border: 4px double #c4d9ca;
+  background: #0f5b3a;
+  border-radius: 9px;
+  color: white;
+  text-align: center;
+}
+.board-label { font: 700 .76rem ui-monospace,monospace; text-transform: uppercase; letter-spacing: .1em; }
+.scoreline {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto auto auto minmax(0,1fr);
+  align-items: center;
+  gap: clamp(5px,1.5vw,18px);
+  margin-top: 14px;
+  font: 900 clamp(1rem,3vw,2.15rem)/1.1 var(--display);
+  font-stretch: 68%;
+  text-transform: uppercase;
+  perspective: 700px;
+}
+.scoreline strong { overflow-wrap: anywhere; text-align: right; }
+.scoreline strong:last-child { text-align: left; }
+.plate {
+  position: relative;
+  padding: .1em;
+  min-width: 1.2em;
+  font-size: clamp(2rem,6vw,4.5rem);
+  font-variant-numeric: tabular-nums;
+  color: #fafff7;
+  background: linear-gradient(#1e2c26 50%, #111b16 50%);
+  border-radius: 5px;
+  box-shadow: 0 3px #071a10;
+}
+.plate::after { content: ""; position: absolute; inset: 50% 0 auto; border-top: 1px solid #081910ba; }
+.board blockquote { margin: 16px auto 0; max-width: 52ch; font-style: italic; overflow-wrap: anywhere; }
+.standings { overflow: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .updated .plate { animation: flip .55s ease-out both; }
+  .updated .plate:nth-of-type(3) { animation-delay: .09s; }
+  .updated blockquote { animation: ink .25s .45s both; }
+}
+@keyframes flip {
+  from { transform: rotateX(-95deg); }
+  70% { transform: rotateX(9deg); }
+  to { transform: rotateX(0); }
+}
+@keyframes ink { from { opacity: 0; transform: translateY(4px); } }

@@ -12,3 +12,16 @@ document.querySelectorAll('[data-copy]').forEach((button) => {
     }
   });
 });
+
+if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  const rows = Array.from(document.querySelectorAll('.standings tr[data-move]'));
+  const positions = rows.map(row => row.getBoundingClientRect().top);
+  rows.forEach((row, index) => {
+    const oldPosition = positions[index + Number(row.dataset.move)];
+    if (oldPosition === undefined || oldPosition === positions[index]) return;
+    row.animate([
+      { transform: 'translateY(' + (oldPosition - positions[index]) + 'px)' },
+      { transform: 'translateY(0)' }
+    ], { duration: 460, delay: 560, easing: 'ease-out', fill: 'backwards' });
+  });
+}
