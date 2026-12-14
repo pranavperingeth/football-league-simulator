@@ -1,0 +1,13 @@
+<div class="league-limits">
+  <div>
+    <label for="max_teams">Team limit</label>
+    <input id="max_teams" name="max_teams" type="number" min="2" max="64" required
+           value="{{ t.max_teams if t else request.form.get('max_teams', 8) }}">
+  </div>
+  <div>
+    <label for="max_members">Member limit</label>
+    <input id="max_members" name="max_members" type="number" min="1" max="999999" placeholder="Unlimited"
+           value="{{ (t.max_members or '') if t else request.form.get('max_members', '') }}">
+  </div>
+</div>
+<small class="muted">Members include the owner and spectators. Leave the member limit blank for unlimited access.</small>

@@ -306,3 +306,11 @@ tr.first .pos, .pts { color: var(--accent); font-weight: 900; }
 @media (prefers-reduced-motion: reduce) {
   .celebration, .replay { display: none; }
 }
+
+.league-limits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.league-limits input { width: 100%; min-width: 0; }
+.roster { margin-block: 16px; }
+.roster summary { cursor: pointer; font-weight: 800; }
+.roster .stack { margin-top: 16px; }
+.roster-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 10px; border-top: 1px solid var(--line); }
+.roster-row strong { overflow-wrap: anywhere; }

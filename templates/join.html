@@ -8,7 +8,12 @@
   <form class="card stack" method="post">
     {{ csrf_field() }}
     {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
-    <div><label for="code">Join code</label><input id="code" class="code-input" name="code" required maxlength="16" autocapitalize="characters" spellcheck="false" autocomplete="off" placeholder="ABCDE-23456"></div>
+    <div><label for="code">Join code</label><input id="code" class="code-input" name="code" value="{{ request.form.get('code', '') }}" required maxlength="16" autocapitalize="characters" spellcheck="false" autocomplete="off" placeholder="ABCDE-23456"></div>
+    <div>
+      <label for="team">Your team (optional)</label>
+      <input id="team" name="team" maxlength="60" value="{{ request.form.get('team', '') }}" placeholder="North Bank">
+      <small class="muted">Enter a name to join the fixtures. Leave it blank to spectate or register later.</small>
+    </div>
     <button type="submit">Join league</button>
   </form>
 </div>

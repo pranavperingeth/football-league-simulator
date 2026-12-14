@@ -163,6 +163,16 @@ def init_db():
         columns = {row[1] for row in con.execute("PRAGMA table_info(matches)")}
         if "stats_json" not in columns:
             con.execute("ALTER TABLE matches ADD COLUMN stats_json TEXT")
+        for table, fields in {
+            "tournaments": {"max_members": "INTEGER", "max_teams": "INTEGER NOT NULL DEFAULT 64"},
+            "teams": {"manager_id": "INTEGER REFERENCES users(id)", "removed": "INTEGER NOT NULL DEFAULT 0"},
+        }.items():
+            columns = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+            for field, definition in fields.items():
+                if field not in columns:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {field} {definition}")
+        con.execute("""CREATE UNIQUE INDEX IF NOT EXISTS team_manager
+                       ON teams(tournament_id, manager_id) WHERE removed = 0""")
     con.close()
 
 
@@ -424,10 +434,10 @@ def compute_table(db, tid, skip_last=False):
     """Build the league table: 3 pts win, 1 pt draw.
     Sorted by Points, Goal Difference, Goals For, then name."""
     teams = db.execute(
-        "SELECT id, name FROM teams WHERE tournament_id = ?", (tid,)
+        "SELECT id, name, removed, manager_id FROM teams WHERE tournament_id = ?", (tid,)
     ).fetchall()
     rows = {
-        t["id"]: {"id": t["id"], "name": t["name"], "p": 0, "w": 0, "d": 0,
+        t["id"]: {"id": t["id"], "name": t["name"], "manager_id": t["manager_id"], "p": 0, "w": 0, "d": 0,
                   "l": 0, "gf": 0, "ga": 0, "gd": 0, "pts": 0, "form": []}
         for t in teams
     }
@@ -479,7 +489,7 @@ def compute_table(db, tid, skip_last=False):
             r["badge"], r["badge_tip"] = "🛡️", f"Unbeaten in {unbeaten}"
         r["form"] = seq[-5:]
     table = sorted(
-        rows.values(),
+        (rows[t["id"]] for t in teams if not t["removed"]),
         key=lambda r: (-r["pts"], -r["gd"], -r["gf"], r["name"].lower()),
     )
     for i, r in enumerate(table, 1):
@@ -910,7 +920,7 @@ def index():
     db = get_db()
     tournaments = db.execute(
         """SELECT t.*, lm.role,
-                  (SELECT COUNT(*) FROM teams WHERE tournament_id = t.id) AS team_count,
+                  (SELECT COUNT(*) FROM teams WHERE tournament_id = t.id AND removed = 0) AS team_count,
                   (SELECT COUNT(*) FROM matches WHERE tournament_id = t.id) AS match_count,
                   (SELECT COUNT(*) FROM league_memberships WHERE tournament_id = t.id) AS member_count
            FROM tournaments t JOIN league_memberships lm ON lm.tournament_id = t.id
@@ -918,6 +928,121 @@ def index():
         (g.user["id"],),
     ).fetchall()
     return render_template("index.html", tournaments=tournaments)
+
+
+def rebuild_schedule(db, tid):
+    """Keep completed fixtures in their rounds and schedule all remaining pairs."""
+    team_ids = [r["id"] for r in db.execute(
+        "SELECT id FROM teams WHERE tournament_id = ? AND removed = 0", (tid,)).fetchall()]
+    # pairs that already have a result are not scheduled again
+    played = {frozenset((m["home_id"], m["away_id"])) for m in db.execute(
+        "SELECT home_id, away_id FROM matches WHERE tournament_id = ?", (tid,)).fetchall()}
+    db.execute("DELETE FROM fixtures WHERE tournament_id = ? AND match_id IS NULL", (tid,))
+    last_round = db.execute(
+        "SELECT COALESCE(MAX(round_no), 0) FROM fixtures WHERE tournament_id = ?", (tid,)
+    ).fetchone()[0]
+    round_no = last_round
+    created = 0
+    for pairs in generate_rounds(team_ids):
+        pairs = [p for p in pairs if frozenset(p) not in played]
+        if not pairs:
+            continue
+        round_no += 1
+        db.executemany(
+            "INSERT INTO fixtures (tournament_id, round_no, home_id, away_id) VALUES (?, ?, ?, ?)",
+            [(tid, round_no, h, a) for h, a in pairs],
+        )
+        created += len(pairs)
+    return created, round_no - last_round
+
+
+def league_limits():
+    teams = request.form.get("max_teams", "64").strip()
+    members = request.form.get("max_members", "", type=str).strip()
+    if not re.fullmatch(r"[0-9]{1,2}", teams) or not 2 <= int(teams) <= 64:
+        raise ValueError("Choose a team limit between 2 and 64.")
+    if members and not re.fullmatch(r"[1-9][0-9]{0,5}", members):
+        raise ValueError("Choose 2–64 teams and a positive member limit up to 999999.")
+    return int(teams), int(members) if members else None
+
+
+def register_team(db, league, name):
+    tid = league["id"]
+    uid = g.user["id"]
+    if league["status"] != "ongoing":
+        raise ValueError("Registration is closed for this league.")
+    if not 1 <= len(name) <= 60:
+        raise ValueError("Enter a team name up to 60 characters.")
+    teams = db.execute("SELECT * FROM teams WHERE tournament_id = ?", (tid,)).fetchall()
+    if any(t["manager_id"] == uid for t in teams):
+        raise ValueError("You already registered a team in this league.")
+    if any(t["name"].casefold() == name.casefold() for t in teams):
+        raise ValueError("That name is already in the league history. Choose another.")
+    if sum(not t["removed"] for t in teams) >= league["max_teams"]:
+        raise ValueError("All team spots are taken. Leave the team name blank to spectate.")
+    db.execute("INSERT INTO teams (tournament_id, name, manager_id) VALUES (?, ?, ?)", (tid, name, uid))
+    rebuild_schedule(db, tid)
+
+
+@app.post("/tournament/<int:tid>/teams")
+@login_required
+def add_team(tid):
+    db = get_db()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        league = get_tournament(db, tid)
+        try:
+            register_team(db, league, " ".join(request.form.get("team", "").split()))
+        except ValueError as error:
+            flash(str(error), "error")
+        else:
+            flash("Team registered. Fixtures updated.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.post("/tournament/<int:tid>/limits")
+@league_owner_required
+def update_limits(tid):
+    db = get_db()
+    league = get_tournament(db, tid, owner=True)
+    if league["status"] != "ongoing":
+        abort(409)
+    try:
+        teams, members = league_limits()
+        if teams < db.execute("SELECT COUNT(*) FROM teams WHERE tournament_id = ? AND removed = 0", (tid,)).fetchone()[0]:
+            raise ValueError("Remove teams before lowering the team limit.")
+        if members and members < db.execute("SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)).fetchone()[0]:
+            raise ValueError("The limit must include all current members.")
+    except ValueError as error:
+        flash(str(error), "error")
+    else:
+        db.execute("UPDATE tournaments SET max_teams = ?, max_members = ? WHERE id = ?", (teams, members, tid))
+        db.commit()
+        flash("League limits saved.", "ok")
+    return redirect(url_for("tournament", tid=tid))
+
+
+@app.post("/tournament/<int:tid>/teams/<int:team_id>/remove")
+@league_owner_required
+def remove_team(tid, team_id):
+    db = get_db()
+    league = get_tournament(db, tid, owner=True)
+    if league["status"] != "ongoing":
+        abort(409)
+    team = db.execute("SELECT * FROM teams WHERE tournament_id = ? AND id = ? AND removed = 0",
+                      (tid, team_id)).fetchone()
+    if not team:
+        abort(404)
+    db.execute("UPDATE teams SET removed = 1 WHERE id = ?", (team_id,))
+    if team["manager_id"] == g.user["id"]:
+        db.execute("UPDATE teams SET manager_id = NULL WHERE id = ?", (team_id,))
+    elif team["manager_id"]:
+        db.execute("DELETE FROM league_memberships WHERE tournament_id = ? AND user_id = ? AND role = 'member'",
+                   (tid, team["manager_id"]))
+    rebuild_schedule(db, tid)
+    db.commit()
+    flash("Team removed. Past results still count.", "ok")
+    return redirect(url_for("tournament", tid=tid))
 
 
 @app.route("/join", methods=["GET", "POST"])
@@ -934,11 +1059,26 @@ def join_league():
     if not invite:
         return render_template("join.html", error="That code is invalid. Check it with the league owner."), 400
     tid = invite["tournament_id"]
+    league = db.execute("SELECT * FROM tournaments WHERE id = ?", (tid,)).fetchone()
+    uid = g.user["id"]
+    if db.execute("SELECT 1 FROM teams WHERE tournament_id = ? AND manager_id = ? AND removed = 1",
+                  (tid, uid)).fetchone():
+        return render_template("join.html", error="The owner removed you from this league."), 403
     added = db.execute(
         """INSERT INTO league_memberships (user_id, tournament_id, role) VALUES (?, ?, 'member')
            ON CONFLICT(user_id, tournament_id) DO NOTHING""",
         (g.user["id"], tid),
     ).rowcount
+    count = db.execute("SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)).fetchone()[0]
+    name = " ".join(request.form.get("team", "").split())
+    try:
+        if added and league["max_members"] and count > league["max_members"]:
+            raise ValueError("This league has reached its member limit.")
+        if name:
+            register_team(db, league, name)
+    except ValueError as error:
+        db.rollback()
+        return render_template("join.html", error=str(error)), 400
     db.commit()
     if added:
         flash("You joined the league.", "ok")
@@ -980,14 +1120,19 @@ def create_tournament():
     error = None
     if not 1 <= len(name) <= 80:
         error = "Enter a league name up to 80 characters."
-    elif not 2 <= len(team_names) <= 64 or any(len(n) > 60 for n in team_names):
-        error = "Enter 2 to 64 different teams, with names up to 60 characters."
+    else:
+        try:
+            max_teams, max_members = league_limits()
+            if len(team_names) > max_teams or any(len(n) > 60 for n in team_names):
+                error = "Check your team limit and use names up to 60 characters."
+        except ValueError as exc:
+            error = str(exc)
     if error:
         return render_template("create.html", known_teams=known_teams, error=error), 400
     db.execute("BEGIN IMMEDIATE")
     cur = db.execute(
-        "INSERT INTO tournaments (name, status, created_at) VALUES (?, 'ongoing', ?)",
-        (name, now_str()),
+        "INSERT INTO tournaments (name, created_at, max_teams, max_members) VALUES (?, ?, ?, ?)",
+        (name, now_str(), max_teams, max_members),
     )
     tid = cur.lastrowid
     db.executemany(
@@ -999,6 +1144,7 @@ def create_tournament():
         (g.user["id"], tid),
     )
     new_invite(db, tid)
+    rebuild_schedule(db, tid)
     db.commit()
     flash("League created.", "ok")
     return redirect(url_for("tournament", tid=tid))
@@ -1019,7 +1165,7 @@ def finish_result_change(db, tid, previous, action, match_id=None):
 def table_quote(change, table, match):
     if change["action"] == "deleted":
         return "Chalk it off. Even the table gets a second chance."
-    if not match:
+    if not match or not table:
         return "New numbers on the board. Time to check the group chat."
     if change["action"] == "corrected" and match["home_goals"] == match["away_goals"]:
         return "The replay’s in. A point apiece, and the argument starts again."
@@ -1094,7 +1240,7 @@ def tournament(tid):
     fixtures_total = len(fixture_rows)
     fixtures_played = sum(1 for f in fixture_rows if f["match_id"] is not None)
     title_race = build_title_race(table, fixture_rows, match_count)
-    awards = build_awards(table, matches) if match_count else []
+    awards = build_awards(table, matches) if match_count and table else []
     def _with_extras(m):
         stats = None
         if m["stats_json"]:
@@ -1147,7 +1293,7 @@ def add_match(tid):
         flash("Goals must be whole numbers between 0 and 99.", "error")
         return redirect(url_for("tournament", tid=tid))
     valid = db.execute(
-        "SELECT COUNT(*) AS c FROM teams WHERE tournament_id = ? AND id IN (?, ?)",
+        "SELECT COUNT(*) AS c FROM teams WHERE tournament_id = ? AND removed = 0 AND id IN (?, ?)",
         (tid, home_id, away_id),
     ).fetchone()["c"]
     if valid != 2:
@@ -1181,27 +1327,7 @@ def generate_fixtures(tid):
     if t["status"] != "ongoing":
         flash("Reopen the tournament before generating fixtures.", "error")
         return redirect(url_for("tournament", tid=tid))
-    team_ids = [r["id"] for r in db.execute(
-        "SELECT id FROM teams WHERE tournament_id = ?", (tid,)).fetchall()]
-    if len(team_ids) < 2:
-        flash("Need at least 2 teams to generate fixtures.", "error")
-        return redirect(url_for("tournament", tid=tid))
-    # pairs that already have a result are not scheduled again
-    played = {frozenset((m["home_id"], m["away_id"])) for m in db.execute(
-        "SELECT home_id, away_id FROM matches WHERE tournament_id = ?", (tid,)).fetchall()}
-    db.execute("DELETE FROM fixtures WHERE tournament_id = ?", (tid,))
-    round_no = 0
-    created = 0
-    for pairs in generate_rounds(team_ids):
-        pairs = [p for p in pairs if frozenset(p) not in played]
-        if not pairs:
-            continue
-        round_no += 1
-        db.executemany(
-            "INSERT INTO fixtures (tournament_id, round_no, home_id, away_id) VALUES (?, ?, ?, ?)",
-            [(tid, round_no, h, a) for h, a in pairs],
-        )
-        created += len(pairs)
+    created, round_no = rebuild_schedule(db, tid)
     db.commit()
     if created:
         flash(f"Fixtures generated: {created} games over {round_no} rounds.", "ok")
@@ -1265,6 +1391,7 @@ def delete_match(mid):
     else:
         previous = standings_order(db, t["id"])
         db.execute("DELETE FROM matches WHERE id = ?", (mid,))
+        rebuild_schedule(db, t["id"])
         finish_result_change(db, t["id"], previous, "deleted")
     return redirect(url_for("tournament", tid=t["id"]))
 
@@ -1307,7 +1434,7 @@ def finish_tournament(tid):
     table, match_count = compute_table(db, tid)
     if t["status"] != "ongoing":
         return redirect(url_for("tournament", tid=tid))
-    if match_count == 0:
+    if not table or match_count == 0:
         flash("Play at least one match before finishing the tournament.", "error")
         return redirect(url_for("tournament", tid=tid))
     winner = table[0]
