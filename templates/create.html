@@ -9,6 +9,19 @@
     {{ csrf_field() }}
     {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
     <div><label for="name">League name</label><input id="name" name="name" required maxlength="80" value="{{ request.form.get('name', '') }}" placeholder="Weekend league"></div>
+    <div>
+      <label for="format">Competition format</label>
+      <select id="format" name="format">
+        {% for value, label in [('league', 'League · table leader wins'), ('playoff', 'League + knockout playoffs'), ('cup', 'Knockout only')] %}
+          <option value="{{ value }}" {% if request.form.get('format') == value %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div id="qualifier-settings">
+      <label for="qualifiers">Top teams advancing to knockouts</label>
+      <input id="qualifiers" type="number" min="2" max="64" name="qualifiers" value="{{ request.form.get('qualifiers', 4) }}">
+    </div>
+    <small class="muted" id="draw-note">Odd knockout rounds give one randomly drawn team a free pass to the next round.</small>
     {% include "_limits.html" %}
     <div>
       <label for="teams">Starting teams (optional)</label>

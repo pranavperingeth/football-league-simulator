@@ -130,6 +130,13 @@ CREATE TABLE IF NOT EXISTS google_accounts (
     user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS cup_byes (
+    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    stage INTEGER NOT NULL,
+    team_id INTEGER NOT NULL REFERENCES teams(id),
+    PRIMARY KEY (tournament_id, stage)
+);
+
 CREATE TABLE IF NOT EXISTS result_proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     fixture_id INTEGER NOT NULL UNIQUE REFERENCES fixtures(id) ON DELETE CASCADE,
@@ -175,8 +182,11 @@ def init_db():
         for table, fields in {
             "tournaments": {
                 "max_members": "INTEGER", "max_teams": "INTEGER NOT NULL DEFAULT 64",
+                "format": "TEXT NOT NULL DEFAULT 'league'",
+                "qualifiers": "INTEGER NOT NULL DEFAULT 4",
                 "result_mode": "TEXT NOT NULL DEFAULT 'own'",
             },
+            "fixtures": {"stage": "INTEGER NOT NULL DEFAULT 0"},
             "teams": {"manager_id": "INTEGER REFERENCES users(id)", "removed": "INTEGER NOT NULL DEFAULT 0"},
         }.items():
             columns = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
@@ -442,7 +452,7 @@ def generate_rounds(team_ids):
     return rounds
 
 
-def compute_table(db, tid, skip_last=False):
+def compute_table(db, tid, skip_last=False, league_only=False):
     """Build the league table: 3 pts win, 1 pt draw.
     Sorted by Points, Goal Difference, Goals For, then name."""
     teams = db.execute(
@@ -454,7 +464,9 @@ def compute_table(db, tid, skip_last=False):
         for t in teams
     }
     matches = db.execute(
-        "SELECT * FROM matches WHERE tournament_id = ? ORDER BY id", (tid,)
+        """SELECT m.* FROM matches m LEFT JOIN fixtures f ON f.match_id = m.id
+           WHERE m.tournament_id = ? AND (? = 0 OR COALESCE(f.stage, 0) = 0) ORDER BY m.id""",
+        (tid, league_only)
     ).fetchall()
     if skip_last:  # used to work out "position before the latest result"
         matches = matches[:-1]
@@ -942,10 +954,87 @@ def index():
     return render_template("index.html", tournaments=tournaments)
 
 
+def cup_stage(db, tid):
+    return db.execute("SELECT COALESCE(MAX(stage), 0) FROM fixtures WHERE tournament_id = ?", (tid,)).fetchone()[0]
+
+
+def draw_round(db, tid, ids, stage):
+    """Persist one random bye when odd. Avoid a second bye while others have had none."""
+    if len(ids) < 2:
+        return
+    if len(ids) % 2:
+        previous = {row[0] for row in db.execute("SELECT team_id FROM cup_byes WHERE tournament_id = ?", (tid,))}
+        lucky = secrets.choice([team for team in ids if team not in previous] or ids)
+        ids.remove(lucky)
+        db.execute("INSERT INTO cup_byes VALUES (?, ?, ?)", (tid, stage, lucky))
+    if stage == 1:
+        # Pair the top seed with the lowest, then second with second-lowest.
+        half = len(ids) // 2
+        ids = [team for pair in zip(ids[:half], reversed(ids)) for team in pair]
+    number = db.execute("SELECT COALESCE(MAX(round_no), 0) + 1 FROM fixtures WHERE tournament_id = ?",
+                        (tid,)).fetchone()[0]
+    db.executemany("""INSERT INTO fixtures (tournament_id, round_no, home_id, away_id, stage)
+                      VALUES (?, ?, ?, ?, ?)""",
+                   [(tid, number, home, away, stage) for home, away in zip(ids[::2], ids[1::2])])
+
+
+def survivors(db, tid, stage):
+    rows = db.execute("""SELECT f.home_id, f.away_id, m.home_goals, m.away_goals
+                         FROM fixtures f LEFT JOIN matches m ON m.id = f.match_id
+                         WHERE f.tournament_id = ? AND f.stage = ? ORDER BY f.id""", (tid, stage)).fetchall()
+    if not rows or any(row["home_goals"] is None for row in rows):
+        return []
+    winners = [home if hg > ag else away for home, away, hg, ag in rows]
+    bye = db.execute("SELECT team_id FROM cup_byes WHERE tournament_id = ? AND stage = ?", (tid, stage)).fetchone()
+    if bye:
+        winners.append(bye[0])
+    return winners
+
+
+def roster_locked(db, league):
+    if league["format"] == "playoff":
+        return bool(cup_stage(db, league["id"]))
+    return league["format"] == "cup" and bool(db.execute(
+        """SELECT 1 FROM fixtures f LEFT JOIN result_proposals p ON p.fixture_id = f.id
+           WHERE f.tournament_id = ? AND (f.match_id IS NOT NULL OR p.id IS NOT NULL)""",
+        (league["id"],)).fetchone())
+
+
+def ready_for_playoffs(db, league, table):
+    if league["format"] != "playoff" or len(table) < league["qualifiers"] or cup_stage(db, league["id"]):
+        return False
+    return not db.execute("""SELECT 1 FROM fixtures f LEFT JOIN result_proposals p ON p.fixture_id = f.id
+                             WHERE f.tournament_id = ? AND (f.match_id IS NULL OR p.id IS NOT NULL)""",
+                          (league["id"],)).fetchone()
+
+
+@app.post("/tournament/<int:tid>/playoffs")
+@league_owner_required
+def start_playoffs(tid):
+    db = get_db()
+    league = get_tournament(db, tid, owner=True)
+    table, _ = compute_table(db, tid)
+    if league["status"] != "ongoing" or not ready_for_playoffs(db, league, table):
+        abort(409, "Finish the league fixtures and review all scores before starting knockouts.")
+    seeds = [row["id"] for row in table[:league["qualifiers"]]]
+    draw_round(db, tid, seeds, 1)
+    db.commit()
+    return redirect(url_for("tournament", tid=tid, _anchor="bracket"))
+
+
 def rebuild_schedule(db, tid):
     """Keep completed fixtures in their rounds and schedule all remaining pairs."""
     team_ids = [r["id"] for r in db.execute(
         "SELECT id FROM teams WHERE tournament_id = ? AND removed = 0", (tid,)).fetchall()]
+    league = db.execute("SELECT * FROM tournaments WHERE id = ?", (tid,)).fetchone()
+    if roster_locked(db, league):
+        abort(409, "The knockout draw is locked.")
+    if league["format"] == "cup":
+        db.execute("DELETE FROM fixtures WHERE tournament_id = ?", (tid,))
+        db.execute("DELETE FROM cup_byes WHERE tournament_id = ?", (tid,))
+        random.shuffle(team_ids)
+        draw_round(db, tid, team_ids, 1)
+        return len(team_ids) // 2, int(len(team_ids) >= 2)
     # pairs that already have a result are not scheduled again
     played = {frozenset((m["home_id"], m["away_id"])) for m in db.execute(
         "SELECT home_id, away_id FROM matches WHERE tournament_id = ?", (tid,)).fetchall()}
@@ -989,7 +1078,7 @@ def league_limits():
 def register_team(db, league, name):
     tid = league["id"]
     uid = g.user["id"]
-    if league["status"] != "ongoing":
+    if league["status"] != "ongoing" or roster_locked(db, league):
         raise ValueError("Registration is closed for this league.")
     if not 1 <= len(name) <= 60:
         raise ValueError("Enter a team name up to 60 characters.")
@@ -1029,6 +1118,8 @@ def update_limits(tid):
         abort(409)
     try:
         teams, members, mode = league_limits()
+        if league["format"] == "playoff" and teams < league["qualifiers"]:
+            raise ValueError("Keep enough spots for the knockout qualifiers.")
         if teams < db.execute("SELECT COUNT(*) FROM teams WHERE tournament_id = ? AND removed = 0", (tid,)).fetchone()[0]:
             raise ValueError("Remove teams before lowering the team limit.")
         if members and members < db.execute("SELECT COUNT(*) FROM league_memberships WHERE tournament_id = ?", (tid,)).fetchone()[0]:
@@ -1071,6 +1162,8 @@ def remove_team(tid, team_id):
     league = get_tournament(db, tid, owner=True)
     if league["status"] != "ongoing":
         abort(409)
+    if roster_locked(db, league):
+        abort(409, "The knockout draw is locked.")
     team = db.execute("SELECT * FROM teams WHERE tournament_id = ? AND id = ? AND removed = 0",
                       (tid, team_id)).fetchone()
     if not team:
@@ -1169,6 +1262,12 @@ def create_tournament():
     else:
         try:
             max_teams, max_members, mode = league_limits()
+            format_name = request.form.get("format", "league")
+            if format_name not in ("league", "cup", "playoff"):
+                raise ValueError("Choose a competition format.")
+            qualifiers = request.form.get("qualifiers", type=int) if format_name == "playoff" else 4
+            if not qualifiers or (format_name == "playoff" and not 2 <= qualifiers <= max_teams):
+                raise ValueError("Choose at least two qualifiers within your team limit.")
             if len(team_names) > max_teams or any(len(n) > 60 for n in team_names):
                 error = "Check your team limit and use names up to 60 characters."
         except ValueError as exc:
@@ -1177,8 +1276,8 @@ def create_tournament():
         return render_template("create.html", known_teams=known_teams, error=error), 400
     db.execute("BEGIN IMMEDIATE")
     cur = db.execute(
-        "INSERT INTO tournaments (name, created_at, max_teams, max_members, result_mode) VALUES (?, ?, ?, ?, ?)",
-        (name, now_str(), max_teams, max_members, mode),
+        "INSERT INTO tournaments (name, created_at, max_teams, max_members, result_mode, format, qualifiers) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (name, now_str(), max_teams, max_members, mode, format_name, qualifiers),
     )
     tid = cur.lastrowid
     db.executemany(
@@ -1201,7 +1300,16 @@ def standings_order(db, tid):
     return [row["id"] for row in table]
 
 
+def advance_cup(db, tid):
+    stage = cup_stage(db, tid)
+    if not stage or db.execute("""SELECT 1 FROM result_proposals p JOIN fixtures f ON p.fixture_id = f.id
+                                  WHERE f.tournament_id = ?""", (tid,)).fetchone():
+        return
+    draw_round(db, tid, survivors(db, tid, stage), stage + 1)
+
+
 def finish_result_change(db, tid, previous, action, match_id=None):
+    advance_cup(db, tid)
     db.commit()
     session["table_change"] = {
         "tid": tid, "previous": previous, "action": action, "match_id": match_id,
@@ -1238,7 +1346,9 @@ def tournament(tid):
     db = get_db()
     db.execute("BEGIN")
     t = get_tournament(db, tid)
-    table, match_count = compute_table(db, tid)
+    stage = cup_stage(db, tid)
+    all_stats, match_count = compute_table(db, tid)
+    table = compute_table(db, tid, league_only=True)[0] if stage and t["format"] == "playoff" else all_stats
     change = session.get("table_change")
     if change and change["tid"] == tid:
         session.pop("table_change")
@@ -1247,6 +1357,8 @@ def tournament(tid):
         change = None
         prev_table, _ = compute_table(db, tid, skip_last=True)
         prev_pos = {row["id"]: row["pos"] for row in prev_table} if match_count >= 2 else {}
+    if stage:
+        prev_pos = {}
     for row in table:
         row["move"] = prev_pos.get(row["id"], row["pos"]) - row["pos"]
     teams_sorted = sorted(table, key=lambda r: r["name"].lower())
@@ -1258,7 +1370,7 @@ def tournament(tid):
            WHERE m.tournament_id = ? ORDER BY m.id DESC""",
         (tid,),
     ).fetchall()
-    scorers = sorted(table, key=lambda r: (-r["gf"], r["name"].lower()))
+    scorers = sorted(all_stats, key=lambda r: (-r["gf"], r["name"].lower()))
     played = [r for r in table if r["p"] > 0]
     best_defence = min(played, key=lambda r: (r["ga"], r["name"].lower())) if played else None
     fixture_rows = db.execute(
@@ -1282,7 +1394,7 @@ def tournament(tid):
     rounds = {}
     for f in fixture_rows:
         f = dict(f)
-        f["can_submit"] = can_submit(t, f)
+        f["can_submit"] = f["stage"] == stage and can_submit(t, f)
         f["ph"] = None  # home win chance in %, only for upcoming fixtures
         if f["match_id"] is None:
             hk, ak = key_of[f["home_id"]], key_of[f["away_id"]]
@@ -1291,7 +1403,21 @@ def tournament(tid):
         rounds.setdefault(f["round_no"], []).append(f)
     fixtures_total = len(fixture_rows)
     fixtures_played = sum(1 for f in fixture_rows if f["match_id"] is not None)
-    title_race = build_title_race(table, fixture_rows, match_count)
+    title_race = build_title_race(table, fixture_rows, match_count) if t["format"] == "league" else None
+    byes = dict(db.execute("""SELECT b.stage, t.name FROM cup_byes b JOIN teams t ON t.id = b.team_id
+                             WHERE b.tournament_id = ?""", (tid,)))
+    cup_rounds = [games for games in rounds.values() if games[0]["stage"]]
+    winners = survivors(db, tid, stage) if stage else []
+    champion = next((r for r in table if winners == [r["id"]]), None)
+    locked = roster_locked(db, t)
+    current_matches = {f["match_id"] for f in fixture_rows if f["stage"] == stage}
+    frozen = {m["id"] for m in matches if stage and m["id"] not in current_matches}
+    future = []
+    if cup_rounds:
+        remaining = len(cup_rounds[-1]) + int(stage in byes)
+        while remaining > 1:
+            future.append(remaining)
+            remaining = (remaining + 1) // 2
     awards = build_awards(table, matches) if match_count and table else []
     def _with_extras(m):
         stats = None
@@ -1306,7 +1432,7 @@ def tournament(tid):
     featured = matches[0] if matches else None
     if change and change["match_id"]:
         featured = next((m for m in matches if m["id"] == change["match_id"]), None)
-    quote = table_quote(change, table, featured) if change else None
+    quote = table_quote(change, table, featured) if change and not stage else None
     invite = None
     members = {}
     if t["role"] == "owner":
@@ -1318,7 +1444,8 @@ def tournament(tid):
     ).fetchone()[0]
     return render_template(
         "tournament.html", t=t, featured=featured, quote=quote, change=change, table=table, teams=teams_sorted, matches=matches,
-        match_count=match_count, scorers=scorers, best_defence=best_defence,
+        stage=stage, future=future, cup_rounds=cup_rounds, byes=byes, champion=champion, locked=locked, frozen=frozen,
+        ready=ready_for_playoffs(db, t, table), match_count=match_count, scorers=scorers, best_defence=best_defence,
         pending=[f for f in fixture_rows if f["proposal_id"]],
         rounds=sorted(rounds.items()), fixtures_total=fixtures_total,
         fixtures_played=fixtures_played, title_race=title_race, awards=awards,
@@ -1331,6 +1458,8 @@ def tournament(tid):
 def add_match(tid):
     db = get_db()
     t = get_tournament(db, tid, owner=True)
+    if t["format"] == "cup" or cup_stage(db, tid):
+        abort(409, "Enter knockout scores on their fixtures.")
     if t["status"] != "ongoing":
         flash("This tournament is finished. Reopen it to add results.", "error")
         return redirect(url_for("tournament", tid=tid))
@@ -1455,7 +1584,11 @@ def fixture_result(fid):
     hg = parse_goals(request.form.get("home_goals"))
     ag = parse_goals(request.form.get("away_goals"))
     stats = sanitize_stats(request.form.get("stats_json"))
-    if hg is None or ag is None:
+    if f["stage"] < cup_stage(db, tid):
+        abort(409, "This round has already advanced.")
+    if f["stage"] and hg == ag:
+        flash("Knockouts need a winner. Include penalties in the score.", "error")
+    elif hg is None or ag is None:
         flash("Goals must be whole numbers between 0 and 99.", "error")
     elif (request.form.get("proposal_id", "") != str(f["proposal_id"] or "")
           or request.form.get("match_id", "") != str(f["match_id"] or "")):
@@ -1473,7 +1606,7 @@ def fixture_result(fid):
                       VALUES (?, ?, ?, ?, ?)""", (fid, g.user["id"], hg, ag, stats))
         db.commit()
         flash("Score submitted for admin approval.", "ok")
-    return redirect(url_for("tournament", tid=tid, _anchor="fixtures"))
+    return redirect(url_for("tournament", tid=tid, _anchor="bracket" if owner and f["stage"] else "fixtures"))
 
 
 @app.post("/proposal/<int:pid>/review")
@@ -1486,25 +1619,28 @@ def review_result(pid):
     if not f:
         abort(409, "This submission changed. Refresh the league before reviewing it.")
     tid = f["tournament_id"]
-    if get_tournament(db, tid, owner=True)["status"] != "ongoing":
+    if get_tournament(db, tid, owner=True)["status"] != "ongoing" or f["stage"] < cup_stage(db, tid):
         abort(409)
     decision = request.form.get("decision")
     if decision == "approve":
         publish_fixture(db, f, f["home_score"], f["away_score"], f["stats_json"])
     elif decision == "reject":
         db.execute("DELETE FROM result_proposals WHERE id = ?", (pid,))
+        advance_cup(db, tid)
         db.commit()
         flash("Submission rejected.", "ok")
     else:
         abort(400)
-    return redirect(url_for("tournament", tid=tid))
+    return redirect(url_for("tournament", tid=tid, _anchor="bracket" if f["stage"] else None))
 
 
 @app.route("/tournament/<int:tid>/fixtures/clear", methods=["POST"])
 @league_owner_required
 def clear_fixtures(tid):
     db = get_db()
-    get_tournament(db, tid, owner=True)
+    league = get_tournament(db, tid, owner=True)
+    if league["format"] != "league":
+        abort(409, "This format uses a fixed schedule.")
     db.execute("DELETE FROM fixtures WHERE tournament_id = ?", (tid,))
     db.commit()
     flash("Fixtures cleared. Played results are kept.", "ok")
@@ -1519,13 +1655,17 @@ def delete_match(mid):
     if m is None:
         abort(404)
     t = get_tournament(db, m["tournament_id"], owner=True)
+    stage = cup_stage(db, t["id"])
+    if stage and not db.execute("SELECT 1 FROM fixtures WHERE match_id = ? AND stage = ?", (mid, stage)).fetchone():
+        abort(409, "This round has already advanced.")
     if t["status"] != "ongoing":
         flash("Reopen the tournament before deleting results.", "error")
     else:
         previous = standings_order(db, t["id"])
         discard_proposal(db, mid)
         db.execute("DELETE FROM matches WHERE id = ?", (mid,))
-        rebuild_schedule(db, t["id"])
+        if not stage:
+            rebuild_schedule(db, t["id"])
         finish_result_change(db, t["id"], previous, "deleted")
     return redirect(url_for("tournament", tid=t["id"]))
 
@@ -1540,6 +1680,9 @@ def edit_match(mid):
     if m is None:
         abort(404)
     t = get_tournament(db, m["tournament_id"], owner=True)
+    stage = cup_stage(db, t["id"])
+    if stage and not db.execute("SELECT 1 FROM fixtures WHERE match_id = ? AND stage = ?", (mid, stage)).fetchone():
+        abort(409, "This round has already advanced.")
     if t["status"] != "ongoing":
         flash("Reopen the tournament before editing results.", "error")
         return redirect(url_for("tournament", tid=t["id"]))
@@ -1549,6 +1692,8 @@ def edit_match(mid):
         flash("Goals must be whole numbers between 0 and 99.", "error")
         return redirect(url_for("tournament", tid=t["id"]))
     stats_json = sanitize_stats(request.form.get("stats_json"))
+    if stage and hg == ag:
+        abort(409, "Knockouts need a winner. Include penalties in the score.")
     if stats_json is None:
         stats_json = m["stats_json"]  # keep existing stats if none resubmitted
     previous = standings_order(db, t["id"])
@@ -1577,6 +1722,12 @@ def finish_tournament(tid):
         flash("Play at least one match before finishing the tournament.", "error")
         return redirect(url_for("tournament", tid=tid))
     winner = table[0]
+    if t["format"] != "league":
+        stage = cup_stage(db, tid)
+        finalists = survivors(db, tid, stage) if stage else []
+        if len(finalists) != 1:
+            abort(409, "Play the knockout final before finishing.")
+        winner = next(row for row in table if row["id"] == finalists[0])
     top = sorted(table, key=lambda r: (-r["gf"], r["name"].lower()))[0]
     db.execute(
         """UPDATE tournaments

@@ -1,0 +1,48 @@
+{% macro round_title(count) -%}
+  {{ {2:'Final', 4:'Semi-finals', 8:'Quarter-finals'}.get(count, 'Round of ' ~ count) }}
+{%- endmacro %}
+<h2 id="bracket">Knockout draw</h2>
+{% if not locked %}<p class="muted">The draw updates as teams enter. The first score submission locks the teams.</p>{% endif %}
+{% if change and change.match_id %}<button type="button" class="secondary small" id="replay-draw" hidden>Replay draw</button>{% endif %}
+<div class="cup-scroll" tabindex="0" role="region" aria-label="Knockout bracket">
+  <div class="cup-tree" data-current="{{ stage }}">
+    {% for games in cup_rounds %}
+      {% set bye = byes.get(loop.index) %}
+      <section class="cup-column">
+        <h3>{{ round_title(games|length * 2 + (1 if bye else 0)) }}</h3>
+        {% for f in games %}
+          <a href="#fixture-{{ f.id }}" class="cup-tie {{ 'just-played' if change and f.match_id and change.match_id == f.match_id }}">
+            {% for name, goals, opponent in [(f.home_name, f.hg, f.ag), (f.away_name, f.ag, f.hg)] %}
+              <span data-team="{{ name }}" class="{{ 'through' if f.match_id and goals > opponent }}">
+                <b>{{ name }}</b><strong>{{ goals if f.match_id else '–' }}</strong>
+              </span>
+            {% endfor %}
+          </a>
+        {% endfor %}
+        {% if bye %}
+          <div class="cup-tie"><span class="through" data-team="{{ bye }}"><b>{{ bye }}</b>Bye</span></div>
+        {% endif %}
+      </section>
+    {% endfor %}
+    {% for count in future %}
+      <section class="cup-column projected">
+        <h3>{{ round_title(count) }}</h3>
+        {% for pair in range(count // 2) %}
+          <div class="cup-tie"><span>To be decided</span><span>To be decided</span></div>
+        {% endfor %}
+        {% if count % 2 %}<div class="cup-tie"><span>Lucky draw · Bye</span></div>{% endif %}
+      </section>
+    {% endfor %}
+    <section class="cup-column">
+      <h3>Champion</h3>
+      <div class="cup-tie"><span class="{{ 'through' if champion }}" data-team="{{ champion.name if champion }}">
+        <b>{{ champion.name if champion else 'Final winner' }}</b> 🏆
+      </span></div>
+    </section>
+  </div>
+</div>
+{% if champion and role == 'owner' and t.status == 'ongoing' and not pending %}
+  <form method="post" action="{{ url_for('finish_tournament', tid=t.id) }}">
+    {{ csrf_field() }}<button type="submit">Finish · Crown {{ champion.name }}</button>
+  </form>
+{% endif %}

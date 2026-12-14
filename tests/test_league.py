@@ -122,3 +122,50 @@ class LeagueTest(unittest.TestCase):
         with self.client.session_transaction() as session:
             session['user_id'] = 1
         return self.client.get(path).data
+
+    def play_round(self, stage):
+        games = self.db.execute('SELECT id FROM fixtures WHERE stage = ? AND match_id IS NULL', (stage,)).fetchall()
+        self.assertTrue(games)
+        for fid, in games:
+            self.post(1, f'/fixture/{fid}/result', home_goals=0, away_goals=1)
+
+    def test_odd_cup(self):
+        self.post(1, '/tournament/new', name='Cup', teams='A,B,C,D,E', format='cup', result_mode='any')
+        tid, code = self.db.execute('SELECT tournament_id, code FROM league_invites').fetchone()
+        path = f'/tournament/{tid}'
+        self.post(2, '/join', code=code)
+        fid, = self.db.execute('SELECT id FROM fixtures LIMIT 1').fetchone()
+        route = f'/fixture/{fid}/result'
+        self.post(1, route, home_goals=1, away_goals=1)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM matches').fetchone()[0], 0)
+        self.post(2, route, home_goals=1, away_goals=0)
+        pid, = self.db.execute('SELECT id FROM result_proposals').fetchone()
+        self.post(1, f'/proposal/{pid}/review', decision='approve')
+        self.post(1, path + '/finish', 409)
+        self.play_round(1)
+        self.post(1, '/match/1/delete', 409)
+        self.play_round(2)
+        self.play_round(3)
+        self.assertEqual(self.db.execute('SELECT COUNT(DISTINCT team_id) FROM cup_byes').fetchone()[0], 2)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM matches').fetchone()[0], 4)
+        self.post(1, path + '/finish')
+        winner = self.db.execute('SELECT name FROM teams WHERE id=(SELECT away_id FROM fixtures WHERE stage=3)').fetchone()[0]
+        self.assertEqual(self.db.execute('SELECT winner_name FROM tournaments').fetchone()[0], winner)
+
+    def test_playoffs(self):
+        self.post(1, '/tournament/new', name='Playoffs', teams='A,B,C,D,E', format='playoff', qualifiers=4)
+        path = '/tournament/1'
+        self.post(1, path + '/playoffs', 409)
+        self.play_round(0)
+        with app.app.app_context():
+            table, _ = app.compute_table(app.get_db(), 1)
+        self.post(1, path + '/playoffs')
+        self.post(1, path + '/playoffs', 409)
+        first = self.db.execute('SELECT home_id, away_id FROM fixtures WHERE stage=1 ORDER BY id').fetchall()
+        self.assertEqual(first, [(table[0]['id'], table[3]['id']), (table[1]['id'], table[2]['id'])])
+        self.play_round(1)
+        self.play_round(2)
+        with app.app.app_context():
+            self.assertEqual(app.compute_table(app.get_db(), 1, league_only=True)[0], table)
+        self.post(1, path + '/finish')
+        self.assertEqual(self.db.execute('SELECT winner_name FROM tournaments').fetchone()[0], table[2]['name'])

@@ -25,7 +25,7 @@
     <tr>
       <td class="team"><a href="{{ url_for('tournament', tid=c['id']) }}">{{ c['name'] }}</a></td>
       <td class="team"><span class="trophy">&#127942;</span> {{ c['winner_name']|emoji }} <strong>{{ c['winner_name'] }}</strong></td>
-      <td>{{ c['winner_points'] }}</td>
+      <td>{{ c['winner_points'] if c.format == 'league' else 'Knockout' }}</td>
       <td class="team">{{ c['top_scorer_name']|emoji }} {{ c['top_scorer_name'] }}</td>
       <td>{{ c['top_scorer_goals'] }}</td>
       <td class="team muted">{{ c['finished_at'] }}</td>

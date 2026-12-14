@@ -9,7 +9,7 @@
   <div>
     <span class="badge {{ t['status'] }}">{{ 'Active' if t['status'] == 'ongoing' else 'Completed' }}</span>
     <h1>{{ t['name'] }}</h1>
-    <p class="sub">{{ table|length }}/{{ t.max_teams }} teams · {{ member_count }}{% if t.max_members %}/{{ t.max_members }}{% endif %} {{ 'member' if member_count == 1 else 'members' }} · {{ role|capitalize }}</p>
+    <p class="sub">{{ {'cup':'Knockout', 'league':'League', 'playoff':'League + knockouts'}[t.format] }} · {{ table|length }}/{{ t.max_teams }} teams · {{ member_count }}{% if t.max_members %}/{{ t.max_members }}{% endif %} {{ 'member' if member_count == 1 else 'members' }} · {{ role|capitalize }}</p>
   </div>
   {% if invite %}
     <details class="card invite">
@@ -28,8 +28,9 @@
   {% endif %}
 </div>
 <nav class="section-nav" aria-label="League sections">
-  <a href="#standings">Standings</a><a href="#fixtures">Fixtures{% if role == 'owner' and pending %} · {{ pending|length }} pending{% endif %}</a><a href="#results">Results</a>
-  {% if role == 'owner' and t.status == "ongoing" and teams|length >= 2 %}<a href="#add-result">Add a result</a>{% endif %}
+  {% if stage %}<a href="#bracket">Bracket</a>{% endif %}
+  {% if t.format != 'cup' %}<a href="#standings">Standings</a>{% endif %}<a href="#fixtures">Fixtures{% if role == 'owner' and pending %} · {{ pending|length }} pending{% endif %}</a><a href="#results">Results</a>
+  {% if role == 'owner' and t.status == "ongoing" and teams|length >= 2 and not stage %}<a href="#add-result">Add a result</a>{% endif %}
   {% if role == 'owner' %}<a href="#manage">Manage</a>{% endif %}
 </nav>
 
@@ -37,7 +38,7 @@
 <div class="card champ" data-party="{{ t.id }}">
   <button type="button" class="replay" hidden>Celebrate again</button>
   <span class="trophy">&#127942;</span> <strong>Champion: {{ t['winner_name'] }}</strong>
-  <span class="muted">({{ t['winner_points'] }} pts)</span><br>
+  {% if not stage %}<span class="muted">({{ t['winner_points'] }} pts)</span>{% endif %}<br>
   <span class="muted">Top scoring team: {{ t['top_scorer_name'] }} ({{ t['top_scorer_goals'] }} goals)
   &middot; Finished {{ t['finished_at'] }}</span>
 </div>
@@ -47,6 +48,8 @@
   {% set mine = teams|selectattr('manager_id', 'equalto', g.user.id)|first %}
   {% if mine %}
     <p class="sub">Your team · <strong>{{ mine.name }}</strong></p>
+  {% elif locked %}
+    <p class="sub">Registration closed · Knockouts underway</p>
   {% elif teams|length < t.max_teams %}
     <details class="card roster" {% if teams|length < 2 %}open{% endif %}>
       <summary>Register your team · {{ t.max_teams - teams|length }} spots left</summary>
@@ -68,7 +71,7 @@
         {% include "_limits.html" %}
         <button class="secondary" type="submit">Save settings</button>
       </form>
-      {% if teams %}<p class="muted">Removing a team keeps past results and reshuffles upcoming fixtures. Its manager loses access and cannot rejoin by code. The owner keeps access.</p>{% endif %}
+      {% if teams and not locked %}<p class="muted">Removing a team keeps past results and reshuffles upcoming fixtures. Its manager loses access and cannot rejoin by code. The owner keeps access.</p>{% endif %}
       {% set assigned = teams|map(attribute='manager_id')|list %}
       {% set available = members|reject('in', assigned)|list %}
       {% for team in teams %}
@@ -87,7 +90,7 @@
               onsubmit="return confirm('Remove this team and revoke its manager’s access? Past results still count.')">
           {{ csrf_field() }}
           <strong>{{ team.name }}{% if team.manager_id %} · {{ members.get(team.manager_id, '') }}{% endif %}</strong>
-          <button class="danger small" type="submit" aria-label="Remove {{ team.name }}">Remove</button>
+          {% if not locked %}<button class="danger small" type="submit" aria-label="Remove {{ team.name }}">Remove</button>{% endif %}
         </form>
       {% endfor %}
     </details>
@@ -101,7 +104,7 @@
   <button type="button" class="replay" hidden>Replay</button>
   {% endif %}
   <div class="board-label">
-    {% if change %}Result {{ change.action }} · Table updated{% else %}Latest result{% endif %}
+    {% if change %}Result {{ change.action }} · {{ 'Bracket' if stage else 'Table' }} updated{% else %}Latest result{% endif %}
   </div>
   {% if featured %}
   <div class="scoreline" data-goals="{{ featured.home_goals + featured.away_goals }}">
@@ -115,7 +118,17 @@
   {% if quote %}<blockquote>“{{ quote }}”</blockquote>{% endif %}
 </section>
 {% endif %}
+{% if stage %}{% include "_bracket.html" %}{% endif %}
+{% if t.format != 'cup' %}
 <h2 id="standings">Standings</h2>
+{% if t.format == 'playoff' %}
+  <p>Top {{ t.qualifiers }} advance to knockouts. {% if not stage %}Complete all league fixtures before the admin starts the draw.{% endif %}</p>
+  {% if ready and role == 'owner' %}
+    <form method="post" action="{{ url_for('start_playoffs', tid=t.id) }}" onsubmit="return confirm('Lock the standings and start the knockout draw?')">
+      {{ csrf_field() }}<button type="submit">Start knockouts · Top {{ t.qualifiers }}</button>
+    </form>
+  {% endif %}
+{% endif %}
 {% if title_race and t['status'] == 'ongoing' %}
 <div class="card race" style="margin-bottom:12px">
   {% if title_race['clinched'] %}&#128081; <strong>{{ title_race['clinched'] }}</strong> have clinched the title. Nobody can catch them!
@@ -133,6 +146,7 @@
     <tr {% if change %}data-move="{{ r.move }}"{% endif %} class="{{ 'first' if r['pos'] == 1 and match_count else '' }}">
       <td class="pos">{{ r['pos'] }}{% if r['move'] > 0 %}<span class="up" title="Up since last result">&#9650;{{ r['move'] }}</span>{% elif r['move'] < 0 %}<span class="down" title="Down since last result">&#9660;{{ -r['move'] }}</span>{% endif %}</td>
       <td class="team"><span class="shirt kit-{{ r.id % 5 }}" aria-hidden="true">{{ r.name[:1]|upper }}</span> <strong>{{ r['name'] }}</strong>
+        {% if t.format == 'playoff' and r.pos <= t.qualifiers %}<small class="qualifier">Top {{ t.qualifiers }}</small>{% endif %}
         {% if r['badge'] %}<span class="{{ 'flame' if r['badge'] == '🔥' else '' }}" title="{{ r['badge_tip'] }}">{{ r['badge'] }}</span>{% endif %}
         {% if r['title_status'] == 'clinched' %}<span title="Champions!">&#128081;</span>{% elif r['title_status'] == 'out' %}<span class="muted" title="Can no longer catch the leader">&#10006;</span>{% endif %}</td>
       <td>{{ r['p'] }}</td><td>{{ r['w'] }}</td><td>{{ r['d'] }}</td><td>{{ r['l'] }}</td>
@@ -148,7 +162,8 @@
 <p class="muted" style="font-size:.8rem">Win = 3 pts, draw = 1 pt. Ties are broken by goal difference, then goals scored.
   &#128293; 3+ wins in a row &middot; &#129398; 3+ defeats in a row &middot; &#128737;&#65039; unbeaten in 5 &middot; &#9650;&#9660; movement since the last update.</p>
 
-{% if role == "owner" and t.status == "ongoing" and teams|length >= 2 %}
+{% endif %}
+{% if role == "owner" and t.status == "ongoing" and teams|length >= 2 and not stage %}
 <h2 id="add-result">Add a result</h2>
 <form method="post" action="{{ url_for('add_match', tid=t['id']) }}" class="card">
           {{ csrf_field() }}
@@ -207,15 +222,15 @@
   <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
     <span class="muted">
       {% if fixtures_total %}{{ fixtures_played }} of {{ fixtures_total }} fixtures played
-      {% else %}No fixtures yet. Each pair of teams plays one game.{% endif %}
+      {% else %}Waiting for teams to enter.{% endif %}
     </span>
-    {% if role == "owner" and t.status == "ongoing" and teams|length >= 2 %}
+    {% if role == "owner" and t.status == "ongoing" and teams|length >= 2 and not locked %}
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <form method="post" action="{{ url_for('generate_fixtures', tid=t['id']) }}"
             {% if fixtures_total %}onsubmit="return confirm('Regenerate fixtures? Unplayed fixtures will be reshuffled; played results are kept.')"{% endif %}>
           {{ csrf_field() }}
         <button type="submit">{% if fixtures_total %}Regenerate{% else %}Generate fixtures{% endif %}</button></form>
-      {% if fixtures_total %}
+      {% if fixtures_total and t.format == "league" %}
       <form method="post" action="{{ url_for('clear_fixtures', tid=t['id']) }}"
             onsubmit="return confirm('Clear fixtures and pending submissions? Played results are kept.')">
           {{ csrf_field() }}
@@ -227,11 +242,13 @@
   {% if fixtures_total and fixtures_played < fixtures_total %}
   <div class="muted" style="font-size:.75rem;margin-top:8px">&#128302; The % next to upcoming fixtures is each team's Elo win chance, based on results in this league.</div>
   {% endif %}
+  {% if stage %}<p class="muted">Knockouts need a winner. Include penalty shootout goals if tied. Earlier rounds lock when the next round is drawn.</p>{% endif %}
   {% for round_no, fx in rounds %}
   <div style="margin-top:16px">
-    <div class="fx-round">Round {{ round_no }}</div>
+    <div class="fx-round">{% if fx[0].stage %}Knockout {{ fx[0].stage }}{% else %}Round {{ round_no }}{% endif %}</div>
+    {% if fx[0].stage in byes %}<p class="bye">{{ byes[fx[0].stage] }} advances by lucky draw</p>{% endif %}
     {% for f in fx %}
-    <div class="fx {{ 'done' if f['match_id'] else '' }}">
+    <div id="fixture-{{ f.id }}" class="fx {{ 'done' if f['match_id'] else '' }}">
       <span class="h">{% if f['ph'] is not none %}<span class="odds" title="Elo win chance">{{ f['ph'] }}%</span>{% endif %}{{ f['home_name'] }}</span>
       {% if f['match_id'] %}
         <span class="score">{{ f['hg'] }} - {{ f['ag'] }}</span>
@@ -338,7 +355,7 @@
               {% endif %}
             </div>
           </div>
-          {% if role == "owner" and t['status'] == 'ongoing' %}
+          {% if role == "owner" and t.status == 'ongoing' and m.id not in frozen %}
           <div style="display:flex;gap:6px;flex-shrink:0;align-items:flex-start">
             <details>
               <summary class="summary-action">Edit</summary>
@@ -366,8 +383,8 @@
 
 <div class="grid cols4 season-stats">
   <div class="card stat"><div class="label">Leader</div>
-    <div class="value">{% if match_count and table %}{{ table[0]['name'] }}{% else %}-{% endif %}</div>
-    <div class="small">{% if match_count and table %}{{ table[0]['pts'] }} pts{% endif %}</div></div>
+    <div class="value">{% if stage %}{{ champion.name if champion else "—" }}{% elif match_count and table %}{{ table[0]['name'] }}{% else %}-{% endif %}</div>
+    <div class="small">{% if stage %}Knockout winner{% elif match_count and table %}{{ table[0]['pts'] }} pts{% endif %}</div></div>
   <div class="card stat"><div class="label">Top scoring team</div>
     <div class="value">{% if match_count and table %}{{ scorers[0]['name'] }}{% else %}-{% endif %}</div>
     <div class="small">{% if match_count and table %}{{ scorers[0]['gf'] }} goals{% endif %}</div></div>
@@ -393,10 +410,12 @@
 <summary>Manage league</summary>
 <div class="actions">
   {% if t['status'] == 'ongoing' %}
+  {% if t.format == 'league' or champion %}
   <form method="post" action="{{ url_for('finish_tournament', tid=t['id']) }}"
         onsubmit="return confirm('Finish the tournament and save the champion and top scoring team?')">
           {{ csrf_field() }}
     <button type="submit">&#127942; Finish league</button></form>
+  {% endif %}
   {% else %}
   <form method="post" action="{{ url_for('reopen_tournament', tid=t['id']) }}">
           {{ csrf_field() }}
