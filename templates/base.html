@@ -29,9 +29,9 @@
         <div class="account-menu card">
           <strong>{{ g.user['name'] }}</strong>
           <p class="muted">{{ g.user['email'] }}</p>
-          {# {% if google_enabled and not g.user['google_connected'] %}
+          {% if google_enabled and not g.user['google_connected'] %}
             <form method="post" action="{{ url_for('google_start') }}">{{ csrf_field() }}<button type="submit" class="secondary">Connect Google</button></form>
-          {% endif %} #}
+          {% endif %}
           <form method="post" action="{{ url_for('logout') }}">{{ csrf_field() }}<button type="submit" class="secondary">Sign out</button></form>
         </div>
       </details>

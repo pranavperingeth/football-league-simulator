@@ -29,7 +29,19 @@ Open `http://127.0.0.1:8080` and create an account. Sign in with email and passw
 
 ## Activate a passwordless account
 
-From the server console, run `python -m flask --app app set-password owner@example.com` using the assigned email and the same database as the site. The prompt hides the password. This works once per passwordless account and creates any missing owner invite codes. Google sign-in is commented out.
+From the server console, run `python -m flask --app app set-password owner@example.com` using the assigned email and the same database as the site. The prompt hides the password. This works once per passwordless account and creates any missing owner invite codes.
+
+## Google sign-in
+
+Create a Google OAuth web client. Register the exact callback URL below, replacing the host for other deployments. Set these in the private WSGI file before importing the app, install requirements and reload.
+
+```python
+os.environ["GOOGLE_CLIENT_ID"] = "your-client-id"
+os.environ["GOOGLE_CLIENT_SECRET"] = "your-client-secret"
+os.environ["GOOGLE_REDIRECT_URI"] = "https://leaguesim.pythonanywhere.com/auth/google/callback"
+```
+
+Leave all three unset for email-only login. Existing password users sign in once and select **Connect Google** in the account menu with the same email.
 
 ## Bring your existing leagues across
 
