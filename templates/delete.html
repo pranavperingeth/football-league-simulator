@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Delete {{ league.name }}{% endblock %}
+{% block content %}
+<div class="form-page">
+  <a class="back" href="{{ url_for('index') }}">← My leagues</a>
+  <h1>Delete {{ league.name }}?</h1>
+  <form class="card stack" method="post" action="{{ url_for('delete_tournament', tid=league.id) }}">
+    {{ csrf_field() }}
+    <strong>{{ counts.teams }} teams · {{ counts.fixtures }} fixtures · {{ counts.matches }} results</strong>
+    <p>This permanently deletes the league for everyone, including its standings, knockout draw, pending scores and invite code. This cannot be undone.</p>
+    <div class="actions">
+      <a class="btn secondary" href="{{ url_for('index') }}">Cancel</a>
+      <button class="danger" name="confirm" value="{{ league.id }}">Permanently delete league</button>
+    </div>
+  </form>
+</div>
+{% endblock %}

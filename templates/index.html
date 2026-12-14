@@ -16,15 +16,23 @@
   <div class="section-heading"><h2 id="league-list">Your leagues</h2><span class="muted">{{ tournaments|length }} {{ 'league' if tournaments|length == 1 else 'leagues' }}</span></div>
   <div class="league-grid">
     {% for league in tournaments %}
-      <a class="card league-card" href="{{ url_for('tournament', tid=league['id']) }}">
-        <div class="league-card-top">
-          <span class="league-mark" aria-hidden="true">{{ league['name'][0]|upper }}</span>
-          <span class="badge {{ league['status'] }}">{{ 'Active' if league['status'] == 'ongoing' else 'Completed' }}</span>
+      <article class="card league-card">
+        <a class="league-link" href="{{ url_for('tournament', tid=league['id']) }}">
+          <div class="league-card-top">
+            <span class="league-mark" aria-hidden="true">{{ league['name'][0]|upper }}</span>
+            <span class="badge {{ league['status'] }}">{{ 'Active' if league['status'] == 'ongoing' else 'Completed' }}</span>
+          </div>
+          <h3>{{ league['name'] }}</h3>
+          <p>{{ league['team_count'] }} teams <span aria-hidden="true">·</span> {{ league['match_count'] }} {{ 'result' if league['match_count'] == 1 else 'results' }} <span aria-hidden="true">·</span> {{ league['member_count'] }} {{ 'member' if league['member_count'] == 1 else 'members' }}</p>
+        </a>
+        <div class="league-card-foot">
+          <span>{{ league.role|capitalize }}</span>
+          {% if league.role == 'owner' %}
+            <a class="delete-link" href="{{ url_for('confirm_deletion', tid=league.id) }}"
+               aria-label="Delete league {{ league.name }}">Delete league</a>
+          {% endif %}
         </div>
-        <h3>{{ league['name'] }}</h3>
-        <p>{{ league['team_count'] }} teams <span aria-hidden="true">·</span> {{ league['match_count'] }} {{ 'result' if league['match_count'] == 1 else 'results' }} <span aria-hidden="true">·</span> {{ league['member_count'] }} {{ 'member' if league['member_count'] == 1 else 'members' }}</p>
-        <div class="league-card-foot"><span>{{ league['role']|capitalize }}</span><span class="league-arrow" aria-hidden="true">↗</span></div>
-      </a>
+      </article>
     {% endfor %}
   </div>
 </section>

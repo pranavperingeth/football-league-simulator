@@ -179,3 +179,36 @@ class LeagueTest(unittest.TestCase):
         self.post(1, '/tournament/new', 400, name='Playoffs', format='playoff', qualifiers=3, max_teams=2)
         self.assertEqual(self.db.execute('SELECT format FROM tournaments ORDER BY id').fetchall(),
                          [('league',), ('cup',)])
+
+    def test_delete_only_selected_league(self):
+        self.post(1, '/tournament/new', name='Cup', teams='A,B,C,D,E', format='cup', result_mode='any')
+        tid, code = self.db.execute('SELECT tournament_id, code FROM league_invites').fetchone()
+        path = f'/tournament/{tid}/delete'
+        self.post(2, '/join', code=code)
+        self.post(1, '/fixture/1/result', home_goals=3, away_goals=2)
+        self.post(2, '/fixture/2/result', home_goals=0, away_goals=2)
+        self.post(2, path, 403, confirm=tid)
+        self.assertNotIn(b'Delete league', self.client.get('/').data)
+        self.post(1, '/tournament/new', name='Keep me', teams='A,B')
+        self.assertIn(path.encode(), self.owner_page('/'))
+        self.assertIn(b'Permanently delete league', self.owner_page(path))
+        self.post(1, path, confirm=tid + 1)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM tournaments').fetchone()[0], 2)
+        self.post(1, path, confirm=tid)
+        self.assertEqual(self.db.execute('SELECT name FROM tournaments').fetchall(), [('Keep me',)])
+        for table in ('teams', 'fixtures', 'matches', 'league_invites', 'league_memberships', 'cup_byes'):
+            self.assertIsNone(self.db.execute(f'SELECT 1 FROM {table} WHERE tournament_id=?', (tid,)).fetchone())
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM result_proposals').fetchone()[0], 0)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM users').fetchone()[0], 5)
+        self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_reclaim_storage(self):
+        self.db.execute('PRAGMA auto_vacuum = NONE')
+        self.db.execute('VACUUM')
+        result = app.app.test_cli_runner().invoke(args=['compact-db'])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.db.execute('PRAGMA auto_vacuum').fetchone()[0], 1)
+        self.post(1, '/tournament/new', name='Large', max_teams=32, teams=','.join(map(str, range(32))))
+        before = os.path.getsize(app.DB_PATH)
+        self.post(1, '/tournament/1/delete', confirm=1)
+        self.assertLess(os.path.getsize(app.DB_PATH), before)

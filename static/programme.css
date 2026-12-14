@@ -356,3 +356,6 @@ a.cup-tie:hover, a.cup-tie:focus-visible { outline: 2px solid var(--accent); }
 .fx:target { background: var(--raised); scroll-margin-top: 100px; }
 
 .stack [hidden] { display: none; }
+.league-link { display: block; color: inherit; }
+.league-link:hover { color: inherit; text-decoration: none; }
+.delete-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--red); font-weight: 700; }

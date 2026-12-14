@@ -174,6 +174,8 @@ CREATE INDEX IF NOT EXISTS attempts_by_window ON attempts(window);
 
 def init_db():
     with sqlite3.connect(DB_PATH, timeout=15) as con:
+        if con.execute("PRAGMA page_count").fetchone()[0] == 0:
+            con.execute("PRAGMA auto_vacuum = FULL")
         con.executescript(SCHEMA)
         con.execute("BEGIN IMMEDIATE")
         columns = {row[1] for row in con.execute("PRAGMA table_info(matches)")}
@@ -1758,14 +1760,43 @@ def reopen_tournament(tid):
     return redirect(url_for("tournament", tid=tid))
 
 
-@app.route("/tournament/<int:tid>/delete", methods=["POST"])
+@app.cli.command("compact-db")
+def compact_db():
+    """Reclaim disk space and enable automatic page reclamation for older databases."""
+    db = get_db()
+    before = os.path.getsize(DB_PATH)
+    try:
+        db.execute("PRAGMA auto_vacuum = FULL")
+        db.execute("VACUUM")
+    except sqlite3.Error as error:
+        raise click.ClickException(f"Could not compact {DB_PATH}: {error}") from error
+    click.echo(f"{DB_PATH}: {before:,} → {os.path.getsize(DB_PATH):,} bytes")
+
+
+@app.get("/tournament/<int:tid>/delete")
+@login_required
+def confirm_deletion(tid):
+    db = get_db()
+    league = get_tournament(db, tid, owner=True)
+    counts = db.execute(
+        """SELECT (SELECT COUNT(*) FROM teams WHERE tournament_id = ?) AS teams,
+                  (SELECT COUNT(*) FROM fixtures WHERE tournament_id = ?) AS fixtures,
+                  (SELECT COUNT(*) FROM matches WHERE tournament_id = ?) AS matches""",
+        (tid, tid, tid),
+    ).fetchone()
+    return render_template("delete.html", league=league, counts=counts)
+
+
+@app.post("/tournament/<int:tid>/delete")
 @league_owner_required
 def delete_tournament(tid):
     db = get_db()
-    get_tournament(db, tid, owner=True)
+    league = get_tournament(db, tid, owner=True)
+    if request.form.get("confirm") != str(tid):
+        return redirect(url_for("confirm_deletion", tid=tid))
     db.execute("DELETE FROM tournaments WHERE id = ?", (tid,))
     db.commit()
-    flash("Tournament deleted.", "ok")
+    flash(f"Deleted {league['name']} and its league data.", "ok")
     return redirect(url_for("index"))
 
 
